@@ -1,0 +1,906 @@
+# -*- coding: utf-8 -*-
+"""????????CTP ????????"""
+
+import os
+import re
+import shutil
+import time
+import threading
+import json
+import logging
+import socket
+import select
+import base64
+import ssl
+import psutil
+from dataclasses import dataclass, asdict
+from typing import Dict, Optional, List, Tuple
+from datetime import datetime
+from pathlib import Path
+from subprocess import Popen, PIPE
+from urllib.parse import urlparse
+
+CONFIG_FILE = "monitor_config.json"
+LOG_FILE = "monitor.log"
+PID_FILE = "monitor.pid"
+GO_CTP_PATH = "../trend_analysis/src/iron_ore_ctp"
+GO_EXE_HINTS = [
+    r"V:\tools\develop\go\go1.25.6.windows-amd64\go\bin\go.exe",
+]
+DEFAULT_CTP_FRONTS = [
+    "tcp://182.254.243.31:30011",
+    "tcp://182.254.243.31:30012",
+    "tcp://182.254.243.31:30013",
+]
+DEFAULT_CTP_FRONT = DEFAULT_CTP_FRONTS[0]
+FRONT_CONNECT_TIMEOUT_SEC = 12
+DEFAULT_PROXY_SERVER = "http://127.0.0.1:2082"
+DEFAULT_OPEN_STATUS_ON_START = False
+
+# 设置日志
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[logging.FileHandler(LOG_FILE, encoding="utf-8"), logging.StreamHandler()],
+)
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class AlertRule:
+    """提醒规则"""
+
+    symbol: str  # 合约代码，例如 "i2605", "au2606"
+    name: str  # 名称
+    upper_price: float = 0
+    lower_price: float = 0
+    upper_change_pct: float = 0
+    lower_change_pct: float = 0
+    enabled: bool = True
+
+
+@dataclass
+class TickData:
+    """Tick 数据"""
+
+    symbol: str
+    last_price: float = 0.0
+    open_price: float = 0.0
+    highest_price: float = 0.0
+    lowest_price: float = 0.0
+    volume: int = 0
+    open_interest: float = 0.0
+    update_time: str = ""
+
+
+class ConfigManager:
+    """配置管理器"""
+
+    DEFAULT_RULES = [
+        AlertRule(
+            symbol="i2605", name="铁矿石2605", upper_change_pct=2, lower_change_pct=2
+        ),
+        AlertRule(
+            symbol="au2606", name="黄金2606", upper_change_pct=1, lower_change_pct=1
+        ),
+    ]
+
+    def __init__(self):
+        self.rules: List[AlertRule] = []
+        self.ctp_user = "cnnjly"
+        self.ctp_pass = ""
+        self.proxy_server = DEFAULT_PROXY_SERVER
+        self.preferred_front = DEFAULT_CTP_FRONT
+        self.open_status_on_start = DEFAULT_OPEN_STATUS_ON_START
+        self.load()
+
+    def load(self):
+        if os.path.exists(CONFIG_FILE):
+            try:
+                with open(CONFIG_FILE, "r", encoding="utf-8-sig") as f:
+                    data = json.load(f)
+                    self.rules = [AlertRule(**r) for r in data.get("rules", [])]
+                    self.ctp_user = data.get("ctp_user", "") or self.ctp_user
+                    self.ctp_pass = data.get("ctp_pass", "")
+                    self.proxy_server = data.get("proxy_server", DEFAULT_PROXY_SERVER)
+                    self.preferred_front = (
+                        data.get("preferred_front", DEFAULT_CTP_FRONT)
+                        or DEFAULT_CTP_FRONT
+                    )
+                    self.open_status_on_start = bool(
+                        data.get("open_status_on_start", DEFAULT_OPEN_STATUS_ON_START)
+                    )
+                logger.info(f"配置已加载 {len(self.rules)} 条规则")
+            except Exception as e:
+                logger.error(f"加载配置失败: {e}")
+                self.rules = self.DEFAULT_RULES.copy()
+                self.proxy_server = DEFAULT_PROXY_SERVER
+                self.preferred_front = DEFAULT_CTP_FRONT
+                self.open_status_on_start = DEFAULT_OPEN_STATUS_ON_START
+        else:
+            self.rules = self.DEFAULT_RULES.copy()
+            self.proxy_server = DEFAULT_PROXY_SERVER
+            self.preferred_front = DEFAULT_CTP_FRONT
+            self.open_status_on_start = DEFAULT_OPEN_STATUS_ON_START
+            self.save()
+
+    def save(self):
+        try:
+            data = {
+                "rules": [asdict(r) for r in self.rules],
+                "ctp_user": self.ctp_user,
+                "ctp_pass": self.ctp_pass,
+                "proxy_server": self.proxy_server or "",
+                "preferred_front": self.preferred_front or DEFAULT_CTP_FRONT,
+                "open_status_on_start": bool(self.open_status_on_start),
+            }
+            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            logger.info("配置已保存")
+        except Exception as e:
+            logger.error(f"保存配置失败: {e}")
+
+    def add_rule(self, rule: AlertRule):
+        for i, r in enumerate(self.rules):
+            if r.symbol == rule.symbol:
+                self.rules[i] = rule
+                return
+        self.rules.append(rule)
+        self.save()
+
+    def remove_rule(self, symbol: str):
+        self.rules = [r for r in self.rules if r.symbol != symbol]
+        self.save()
+
+    def get_enabled_symbols(self) -> List[str]:
+        return [r.symbol for r in self.rules if r.enabled]
+
+    def get_rule(self, symbol: str) -> Optional[AlertRule]:
+        for r in self.rules:
+            if r.symbol == symbol:
+                return r
+        return None
+
+
+class CTPRunner:
+    """CTP Go 程序运行器"""
+
+    def __init__(self, config: ConfigManager):
+        self.config = config
+        self.process: Optional[Popen] = None
+        self.running = False
+        self.tick_callbacks: List[callable] = []
+        self.tick_data: Dict[str, TickData] = {}
+        self.base_prices: Dict[str, float] = {}
+        self.reader_thread: Optional[threading.Thread] = None
+        self.stderr_thread: Optional[threading.Thread] = None
+        self.tick_file_thread: Optional[threading.Thread] = None
+        self.stderr_lines: List[str] = []
+        self.status: str = "未连接"
+        self.last_tick_time: str = "-"
+        self.start_timestamp: float = 0.0
+        self.proxy_forwarder: Optional["ProxyForwarder"] = None
+        self.current_front: str = ""
+        self.tick_output_path: str = ""
+
+    def _parse_front_text(self, front_text: str) -> Tuple[str, int]:
+        front = (front_text or "").strip()
+        if not front:
+            raise ValueError("前置地址为空")
+        if front.startswith("tcp://"):
+            front = front[len("tcp://") :]
+
+        host, port_str = front.split(":", 1)
+        return host.strip(), int(port_str.strip())
+
+    def _get_front_candidates(self) -> List[str]:
+        env_front = (os.environ.get("CTP_MD_FRONT") or "").strip()
+        if env_front:
+            parts = [p.strip() for p in env_front.split(",") if p.strip()]
+            return parts or [env_front]
+
+        fronts = DEFAULT_CTP_FRONTS.copy()
+        preferred = (self.config.preferred_front or "").strip()
+        if preferred and preferred in fronts:
+            fronts.remove(preferred)
+            fronts.insert(0, preferred)
+        elif preferred:
+            fronts.insert(0, preferred)
+
+        deduped: List[str] = []
+        for front in fronts:
+            if front and front not in deduped:
+                deduped.append(front)
+        return deduped
+
+    def _parse_front(self) -> Tuple[str, int]:
+        return self._parse_front_text(DEFAULT_CTP_FRONT)
+
+    def _normalize_front(self, host: str, port: int) -> str:
+        return f"tcp://{host}:{port}"
+
+    def _build_go_command(self, go_exe: str, front: str, out_path: str) -> List[str]:
+        return [
+            go_exe,
+            "run",
+            "./src/iron_ore_ctp",
+            "-front",
+            front,
+            "-out",
+            out_path,
+            "-user",
+            self.config.ctp_user,
+            "-pass",
+            self.config.ctp_pass,
+            "-auto-main",
+            "-instruments",
+            ",".join(self.config.get_enabled_symbols()),
+        ]
+
+    def _cleanup_proxy_forwarder(self):
+        if self.proxy_forwarder:
+            self.proxy_forwarder.stop()
+            self.proxy_forwarder = None
+
+    def _prepare_front_with_proxy(self, front: str) -> str:
+        target_host, target_port = self._parse_front_text(front)
+        front = self._normalize_front(target_host, target_port)
+
+        proxy_text = (self.config.proxy_server or "").strip()
+        if not proxy_text:
+            return front
+
+        forwarder = ProxyForwarder(proxy_text, target_host, target_port)
+        local_host, local_port = forwarder.start()
+        self.proxy_forwarder = forwarder
+
+        proxied_front = self._normalize_front(local_host, local_port)
+        logger.info(
+            f"已启用外网代理隧道: 前置 {target_host}:{target_port} 经代理 {proxy_text} 出网（本地转发 {local_host}:{local_port}）"
+        )
+        return proxied_front
+
+    def _start_single_front(self, go_exe: str, front: str) -> bool:
+        self._cleanup_proxy_forwarder()
+        front_to_use = front
+        try:
+            front_to_use = self._prepare_front_with_proxy(front)
+        except Exception as e:
+            logger.error(f"代理配置不可用，回退直连前置: {e}")
+
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.tick_output_path = str(
+            (Path("../trend_analysis/data") / f"monitor_ticks_{timestamp}.jsonl").resolve()
+        )
+        logger.info(f"Tick 输出文件: {self.tick_output_path}")
+
+        cmd = self._build_go_command(go_exe, front_to_use, self.tick_output_path)
+        logger.info(f"启动 CTP: {' '.join(cmd)}")
+
+        try:
+            env = os.environ.copy()
+            proxy_text = (self.config.proxy_server or "").strip()
+            if proxy_text:
+                env["HTTP_PROXY"] = proxy_text
+                env["HTTPS_PROXY"] = proxy_text
+                env["ALL_PROXY"] = proxy_text
+                logger.info(f"已设置子进程代理环境: {proxy_text}")
+
+            if not env.get("CC") and Path(r"D:\cygwin64\bin\x86_64-w64-mingw32-gcc.exe").exists():
+                env["CC"] = r"D:\cygwin64\bin\x86_64-w64-mingw32-gcc.exe"
+            if not env.get("CXX") and Path(r"D:\cygwin64\bin\x86_64-w64-mingw32-g++.exe").exists():
+                env["CXX"] = r"D:\cygwin64\bin\x86_64-w64-mingw32-g++.exe"
+
+            mingw_runtime_dir = (
+                r"D:\cygwin64\usr\x86_64-w64-mingw32\sys-root\mingw\bin"
+            )
+            path_items = []
+            if Path(mingw_runtime_dir).exists():
+                path_items.append(mingw_runtime_dir)
+
+            ctp_dll_dir = self.find_ctp_dll_dir()
+            if ctp_dll_dir:
+                path_items.append(ctp_dll_dir)
+                logger.info(f"使用 CTP DLL 目录: {ctp_dll_dir}")
+            if path_items:
+                env["PATH"] = ";".join(path_items) + ";" + env.get("PATH", "")
+
+            self.tick_data = {}
+            self.base_prices = {}
+            self.stderr_lines = []
+            self.status = "启动中"
+            self.last_tick_time = "-"
+            self.start_timestamp = time.time()
+            self.current_front = front
+
+            self.process = Popen(
+                cmd,
+                stdout=PIPE,
+                stderr=PIPE,
+                text=True,
+                bufsize=1,
+                cwd="../trend_analysis",
+                env=env,
+            )
+            self.running = True
+
+            self.reader_thread = threading.Thread(target=self._read_output, daemon=True)
+            self.reader_thread.start()
+
+            self.stderr_thread = threading.Thread(target=self._read_stderr, daemon=True)
+            self.stderr_thread.start()
+
+            self.tick_file_thread = threading.Thread(target=self._read_tick_file, daemon=True)
+            self.tick_file_thread.start()
+
+            for _ in range(FRONT_CONNECT_TIMEOUT_SEC * 10):
+                time.sleep(0.1)
+                exit_code = self.process.poll() if self.process else None
+                if exit_code is not None:
+                    detail = (
+                        " | ".join(self.stderr_lines[-3:])
+                        if self.stderr_lines
+                        else "无错误输出"
+                    )
+                    logger.error(f"CTP 进程启动后立即退出 (code={exit_code}): {detail}")
+                    self.running = False
+                    self.status = "启动失败"
+                    self.process = None
+                    self._cleanup_proxy_forwarder()
+                    return False
+
+                if self._is_connected_status(self.status):
+                    logger.info(f"CTP 前置连接成功: {front}")
+                    return True
+
+            logger.warning(f"前置连接超时 {FRONT_CONNECT_TIMEOUT_SEC}s: {front}")
+            self._stop_process_tree()
+            self._cleanup_proxy_forwarder()
+            self.running = False
+            self.status = "已启动，等待连接"
+            return False
+        except Exception as e:
+            logger.error(f"启动 CTP 失败: {e}")
+            self.status = "启动失败"
+            self._cleanup_proxy_forwarder()
+            self.running = False
+            return False
+
+    def _is_connected_status(self, status: str) -> bool:
+        status = (status or "").strip()
+        if not status:
+            return False
+
+        prefixes = (
+            "前置已连接",
+            "认证成功",
+            "登录成功",
+            "订阅成功",
+            "行情接收中",
+        )
+        return any(status.startswith(prefix) for prefix in prefixes)
+
+    def cleanup_stale_processes(self):
+        """清理可能残留的 CTP/go run 进程，避免僵尸子进程影响新会话"""
+        current_pid = os.getpid()
+        killed = 0
+
+        for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+            try:
+                pid = proc.info.get("pid")
+                if not pid or pid == current_pid:
+                    continue
+
+                name = (proc.info.get("name") or "").lower()
+                cmdline = " ".join(proc.info.get("cmdline") or []).lower()
+
+                is_ctp_binary = (
+                    name == "iron_ore_ctp.exe" and "iron_ore_ctp" in cmdline
+                )
+                is_go_run_ctp = (
+                    name == "go.exe"
+                    and "go" in cmdline
+                    and " run " in f" {cmdline} "
+                    and "iron_ore_ctp" in cmdline
+                )
+
+                if not (is_ctp_binary or is_go_run_ctp):
+                    continue
+
+                proc.kill()
+                killed += 1
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+            except Exception:
+                continue
+
+        if killed:
+            logger.warning(f"已清理遗留 CTP 进程 {killed} 个")
+
+    def _stop_process_tree(self):
+        if not self.process:
+            return
+
+        try:
+            parent = psutil.Process(self.process.pid)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            parent = None
+
+        try:
+            if parent:
+                children = parent.children(recursive=True)
+                for child in children:
+                    try:
+                        child.terminate()
+                    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                        continue
+
+                _, alive_children = psutil.wait_procs(children, timeout=2)
+                for child in alive_children:
+                    try:
+                        child.kill()
+                    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                        continue
+
+                try:
+                    parent.terminate()
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                    pass
+
+                try:
+                    parent.wait(timeout=3)
+                except (psutil.TimeoutExpired, psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                    try:
+                        parent.kill()
+                    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                        pass
+            else:
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=3)
+                except Exception:
+                    self.process.kill()
+        finally:
+            self.process = None
+
+    def _get_ctp_go_version(self) -> Optional[str]:
+        trend_analysis_dir = Path("../trend_analysis")
+        go_mod_file = trend_analysis_dir / "go.mod"
+        if not go_mod_file.exists():
+            return None
+
+        try:
+            content = go_mod_file.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return None
+
+        match = re.search(r"github\.com/kkqy/ctp-go\s+(v[^\s]+)", content)
+        if not match:
+            return None
+        return match.group(1)
+
+    def find_ctp_dll_dir(self) -> Optional[str]:
+        gopath = os.environ.get("GOPATH") or str(Path.home() / "go")
+        base = Path(gopath) / "pkg" / "mod" / "github.com" / "kkqy"
+        if not base.exists():
+            return None
+
+        candidates: List[Path] = []
+        ctp_go_version = self._get_ctp_go_version()
+        if ctp_go_version:
+            preferred = base / f"ctp-go@{ctp_go_version}" / "windows" / "x64"
+            candidates.append(preferred)
+
+        for path in sorted(base.glob("ctp-go@*/windows/x64")):
+            if path not in candidates:
+                candidates.append(path)
+
+        for path in candidates:
+            md = path / "thostmduserapi_se.dll"
+            td = path / "thosttraderapi_se.dll"
+            if md.exists() and td.exists():
+                return str(path)
+        return None
+
+    def add_tick_callback(self, callback):
+        if callback not in self.tick_callbacks:
+            self.tick_callbacks.append(callback)
+
+    def start(self):
+        if self.running:
+            return
+
+        if not self.config.ctp_user or not self.config.ctp_pass:
+            logger.error("未配置 CTP 账号")
+            return False
+
+        if not self.find_go_program():
+            logger.error("未找到 Go CTP 程序")
+            return False
+
+        self.cleanup_stale_processes()
+        self._cleanup_proxy_forwarder()
+
+        go_exe = self.find_go_executable()
+        if not go_exe:
+            logger.error("未找到 go.exe，请安装 Go 或将 go.exe 加入 PATH")
+            return False
+
+        fronts = self._get_front_candidates()
+        logger.info(f"准备连接前置列表: {', '.join(fronts)}")
+
+        for idx, front in enumerate(fronts, start=1):
+            logger.info(f"尝试前置({idx}/{len(fronts)}): {front}")
+            if self._start_single_front(go_exe, front):
+                return True
+
+        logger.error("所有前置地址连接失败")
+        self.status = "启动失败"
+        return False
+
+    def _read_output(self):
+        while self.running and self.process:
+            line = self.process.stdout.readline()
+            if not line:
+                break
+
+            line = line.strip()
+            if not line:
+                continue
+
+            if line.startswith("STATUS:"):
+                self._handle_status_line(line)
+            else:
+                logger.info(f"CTP stdout: {line}")
+
+    def _read_tick_file(self):
+        tick_file = Path(self.tick_output_path)
+        waited = 0.0
+        while self.running and waited < 30 and not tick_file.exists():
+            time.sleep(0.2)
+            waited += 0.2
+
+        if not tick_file.exists():
+            logger.warning(f"Tick 文件未创建: {self.tick_output_path}")
+            return
+
+        try:
+            with open(tick_file, "r", encoding="utf-8", errors="ignore") as f:
+                while self.running and self.process:
+                    line = f.readline()
+                    if not line:
+                        if self.process and self.process.poll() is not None:
+                            break
+                        time.sleep(0.1)
+                        continue
+
+                    line = line.strip()
+                    if not line:
+                        continue
+
+                    try:
+                        data = json.loads(line)
+                        if "instrument_id" in data:
+                            self._handle_tick(data)
+                    except json.JSONDecodeError:
+                        continue
+        except Exception as e:
+            logger.error(f"读取 Tick 文件失败: {e}")
+
+    def _handle_status_line(self, line: str):
+        logger.info(f"CTP status: {line}")
+        payload = line.removeprefix("STATUS:").strip()
+        if not payload:
+            return
+
+        parts = payload.split(maxsplit=1)
+        code = parts[0]
+        detail = parts[1] if len(parts) > 1 else ""
+
+        if code == "FRONT_CONNECTED":
+            self.status = "前置已连接"
+        elif code == "FRONT_DISCONNECTED":
+            self.status = "前置连接断开"
+        elif code == "AUTH_OK":
+            self.status = "认证成功"
+        elif code == "AUTH_ERR":
+            self.status = f"认证失败: {detail}" if detail else "认证失败"
+        elif code == "LOGIN_OK":
+            self.status = f"登录成功: {detail}" if detail else "登录成功"
+        elif code == "LOGIN_ERR":
+            self.status = f"登录失败: {detail}" if detail else "登录失败"
+        elif code == "LOGIN_REQ_ERR":
+            self.status = f"登录请求失败: {detail}" if detail else "登录请求失败"
+        elif code == "SUB_OK":
+            self.status = f"订阅成功: {detail}" if detail else "订阅成功"
+        elif code == "SUB_ERR":
+            self.status = f"订阅失败: {detail}" if detail else "订阅失败"
+        elif code == "SUB_EMPTY":
+            self.status = "未配置订阅合约"
+        elif code == "SUB_REQ_ERR":
+            self.status = f"订阅请求失败: {detail}" if detail else "订阅请求失败"
+        elif code == "SHUTDOWN":
+            self.status = "已停止"
+        else:
+            self.status = payload
+
+    def _read_stderr(self):
+        while self.running and self.process:
+            line = self.process.stderr.readline()
+            if not line:
+                break
+
+            line = line.strip()
+            if not line:
+                continue
+
+            if line == "exit status 15" and not self.running:
+                continue
+
+            self.stderr_lines.append(line)
+            self.status = "运行异常（见日志）"
+            if len(self.stderr_lines) > 50:
+                self.stderr_lines.pop(0)
+            logger.error(f"CTP stderr: {line}")
+
+    def _handle_tick(self, data: dict):
+        symbol = data.get("instrument_id", "").lower()
+        if not symbol:
+            return
+
+        # 首次价格作为基准
+        last_price = data.get("last_price", 0)
+        if symbol not in self.base_prices and last_price > 0:
+            self.base_prices[symbol] = last_price
+            logger.info(f"{symbol} 基准价: {last_price:.2f}")
+
+        # 更新 Tick 数据
+        tick = TickData(
+            symbol=symbol,
+            last_price=last_price,
+            highest_price=data.get("high_price", 0),
+            lowest_price=data.get("low_price", 0),
+            volume=data.get("volume", 0),
+            open_interest=data.get("open_interest", 0),
+            update_time=data.get("update_time", ""),
+        )
+        self.tick_data[symbol] = tick
+        self.last_tick_time = tick.update_time or datetime.now().strftime("%H:%M:%S")
+        self.status = "行情接收中"
+
+        # 通知回调
+        for callback in self.tick_callbacks:
+            try:
+                callback(tick)
+            except Exception as e:
+                logger.error(f"Tick 回调错误: {e}")
+
+    def stop(self):
+        self.running = False
+        self.status = "已停止"
+        self._stop_process_tree()
+        self._cleanup_proxy_forwarder()
+
+    def get_tick(self, symbol: str) -> Optional[TickData]:
+        return self.tick_data.get(symbol.lower())
+
+    def get_change_pct(self, symbol: str) -> float:
+        tick = self.tick_data.get(symbol.lower())
+        if not tick or tick.last_price == 0:
+            return 0.0
+
+        base = self.base_prices.get(symbol.lower(), tick.last_price)
+        if base == 0:
+            return 0.0
+        return ((tick.last_price - base) / base) * 100
+
+    def find_go_program(self) -> bool:
+        """检查 Go 程序是否存在"""
+        base_path = Path("../trend_analysis")
+        src_path = base_path / "src" / "iron_ore_ctp"
+        return src_path.exists()
+
+    def find_go_executable(self) -> Optional[str]:
+        go_path = shutil.which("go")
+        if go_path:
+            return go_path
+
+        for candidate in GO_EXE_HINTS:
+            if Path(candidate).exists():
+                return candidate
+
+        return None
+
+
+class ProxyForwarder:
+    """将本地端口通过 HTTP 代理 CONNECT 转发到目标前置地址"""
+
+    def __init__(self, proxy_url: str, target_host: str, target_port: int):
+        self.proxy_url = proxy_url.strip()
+        self.target_host = target_host
+        self.target_port = target_port
+
+        self.proxy_host = ""
+        self.proxy_port = 0
+        self.proxy_scheme = "http"
+        self.proxy_auth_header = ""
+
+        self.server: Optional[socket.socket] = None
+        self.server_thread: Optional[threading.Thread] = None
+        self.stop_event = threading.Event()
+        self.local_host = "127.0.0.1"
+        self.local_port = 0
+
+        self._parse_proxy_url()
+
+    def _parse_proxy_url(self):
+        parsed = urlparse(self.proxy_url)
+        scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https"):
+            raise ValueError("代理仅支持 http/https")
+        if not parsed.hostname or not parsed.port:
+            raise ValueError("代理地址缺少主机或端口")
+
+        self.proxy_scheme = scheme
+        self.proxy_host = parsed.hostname
+        self.proxy_port = int(parsed.port)
+
+        username = parsed.username
+        password = parsed.password
+        if username is not None:
+            raw = f"{username}:{password or ''}".encode("utf-8")
+            token = base64.b64encode(raw).decode("ascii")
+            self.proxy_auth_header = f"Proxy-Authorization: Basic {token}\r\n"
+
+    def start(self) -> Tuple[str, int]:
+        self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.server.bind((self.local_host, 0))
+        self.server.listen(8)
+        self.server.settimeout(1.0)
+        self.local_port = self.server.getsockname()[1]
+
+        self.server_thread = threading.Thread(target=self._serve, daemon=True)
+        self.server_thread.start()
+        return self.local_host, self.local_port
+
+    def stop(self):
+        self.stop_event.set()
+        if self.server:
+            try:
+                self.server.close()
+            except Exception:
+                pass
+            self.server = None
+
+    def _serve(self):
+        if not self.server:
+            return
+
+        while not self.stop_event.is_set():
+            try:
+                client_sock, _ = self.server.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+            t = threading.Thread(target=self._handle_client, args=(client_sock,), daemon=True)
+            t.start()
+
+    def _handle_client(self, client_sock: socket.socket):
+        upstream = None
+        try:
+            client_sock.settimeout(10)
+            upstream = socket.create_connection((self.proxy_host, self.proxy_port), timeout=10)
+            if self.proxy_scheme == "https":
+                context = ssl.create_default_context()
+                upstream = context.wrap_socket(upstream, server_hostname=self.proxy_host)
+            upstream.settimeout(10)
+
+            connect_req = (
+                f"CONNECT {self.target_host}:{self.target_port} HTTP/1.1\r\n"
+                f"Host: {self.target_host}:{self.target_port}\r\n"
+                f"Proxy-Connection: Keep-Alive\r\n"
+                f"{self.proxy_auth_header}"
+                f"\r\n"
+            )
+            upstream.sendall(connect_req.encode("utf-8"))
+
+            response = self._read_http_response(upstream)
+            if not response.startswith("HTTP/1.1 200") and not response.startswith("HTTP/1.0 200"):
+                raise ConnectionError(f"代理 CONNECT 失败: {response.splitlines()[0] if response else '空响应'}")
+
+            client_sock.settimeout(None)
+            upstream.settimeout(None)
+            self._relay_bidirectional(client_sock, upstream)
+        except Exception as e:
+            logger.error(f"代理转发连接失败: {e}")
+        finally:
+            for sock in (client_sock, upstream):
+                if sock is None:
+                    continue
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+    def _read_http_response(self, sock: socket.socket) -> str:
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+            if len(data) > 65536:
+                break
+        return data.decode("latin-1", errors="ignore")
+
+    def _relay_bidirectional(self, left: socket.socket, right: socket.socket):
+        sockets = [left, right]
+        while not self.stop_event.is_set():
+            readable, _, exceptional = select.select(sockets, [], sockets, 1.0)
+            if exceptional:
+                break
+            if not readable:
+                continue
+
+            for src in readable:
+                dst = right if src is left else left
+                try:
+                    data = src.recv(8192)
+                    if not data:
+                        return
+                    dst.sendall(data)
+                except Exception:
+                    return
+
+class AlertChecker:
+    """提醒检查器"""
+
+    def __init__(self, icon):
+        self.icon = icon
+        self.last_alert_time: Dict[str, float] = {}
+        self.alert_cooldown = 60
+
+    def check_tick(
+        self, tick: TickData, rule: AlertRule, change_pct: float
+    ) -> Optional[str]:
+        if not rule.enabled or tick.last_price == 0:
+            return None
+
+        alerts = []
+
+        if rule.upper_price > 0 and tick.last_price >= rule.upper_price:
+            alerts.append(
+                f"价格突破上限: {tick.last_price:.2f} >= {rule.upper_price:.2f}"
+            )
+
+        if rule.lower_price > 0 and tick.last_price <= rule.lower_price:
+            alerts.append(f"价格跌破下限: {tick.last_price:.2f} <= {rule.lower_price:.2f}")
+
+        if rule.upper_change_pct > 0 and change_pct >= rule.upper_change_pct:
+            alerts.append(f"涨幅达到 {change_pct:.2f}% (阈值 {rule.upper_change_pct}%)")
+
+        if rule.lower_change_pct > 0 and change_pct <= -rule.lower_change_pct:
+            alerts.append(
+                f"跌幅达到 {abs(change_pct):.2f}% (阈值 {rule.lower_change_pct}%)"
+            )
+
+        if alerts:
+            now = time.time()
+            last_time = self.last_alert_time.get(rule.symbol, 0)
+            if now - last_time >= self.alert_cooldown:
+                self.last_alert_time[rule.symbol] = now
+                msg = (
+                    f"{rule.name} ({rule.symbol})\n当前价格: {tick.last_price:.2f}\n涨跌幅: {change_pct:+.2f}%\n\n"
+                    + "\n".join(alerts)
+                )
+                return msg
+
+
+
+
+
+
+        return None

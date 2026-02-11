@@ -11,3 +11,7 @@ monitor_config_ctp.json
 __pycache__/
 *.pyc
 *.pyo
+
+# Runtime temp files
+monitor.pid
+tmp/

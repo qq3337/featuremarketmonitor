@@ -1,0 +1,73 @@
+# -*- coding: utf-8 -*-
+"""???????PID ??????"""
+
+import os
+import signal
+import sys
+import time
+from typing import Optional
+
+import psutil
+
+from .core import PID_FILE
+
+def write_pid():
+    """写入当前进程 PID"""
+    with open(PID_FILE, "w") as f:
+        f.write(str(os.getpid()))
+
+
+def read_pid() -> Optional[int]:
+    """读取 PID 文件"""
+    if os.path.exists(PID_FILE):
+        try:
+            with open(PID_FILE, "r") as f:
+                return int(f.read().strip())
+        except:
+            return None
+    return None
+
+
+def remove_pid():
+    """删除 PID 文件"""
+    if os.path.exists(PID_FILE):
+        os.remove(PID_FILE)
+
+
+def is_running(pid: int) -> bool:
+    """检查进程是否运行"""
+    try:
+        return psutil.pid_exists(pid)
+    except:
+        return False
+
+
+def quit_running():
+    """退出正在运行的程序"""
+    pid = read_pid()
+    if pid and is_running(pid):
+        try:
+            if sys.platform == "win32":
+                os.kill(pid, signal.CTRL_C_EVENT)
+            else:
+                os.kill(pid, signal.SIGTERM)
+
+            print(f"已发送退出信号到进程 {pid}")
+            time.sleep(1)
+
+            if is_running(pid):
+                psutil.Process(pid).terminate()
+                print(f"已强制终止进程 {pid}")
+
+            remove_pid()
+            return True
+        except Exception as e:
+            print(f"退出失败: {e}")
+            return False
+
+    print("程序未运行")
+    remove_pid()
+    return True
+
+
+# ==================== 主程序 ====================
