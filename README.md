@@ -78,6 +78,7 @@ D:\Python\Python311\python.exe market_monitor.py
 - 若设置环境变量 `CTP_MD_FRONT`，则优先使用该地址；支持逗号分隔多个地址进行轮询。
 - 若配置了 `proxy_server`，连接前置时会通过代理隧道出网。
 - 可通过托盘菜单“切换前置”或配置项 `preferred_front` 指定首选前置。
+- 可通过 `open_status_on_start` 配置程序启动时自动打开“查看状态”窗口。
 
 ```json
 {
@@ -85,6 +86,7 @@ D:\Python\Python311\python.exe market_monitor.py
   "ctp_pass": "your_password",
   "proxy_server": "http://127.0.0.1:2082",
   "preferred_front": "tcp://182.254.243.31:30011",
+  "open_status_on_start": true,
   "rules": [
     {
       "symbol": "i2605",

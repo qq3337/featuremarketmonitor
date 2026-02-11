@@ -47,6 +47,7 @@ DEFAULT_CTP_FRONTS = [
 DEFAULT_CTP_FRONT = DEFAULT_CTP_FRONTS[0]
 FRONT_CONNECT_TIMEOUT_SEC = 12
 DEFAULT_PROXY_SERVER = "http://127.0.0.1:2082"
+DEFAULT_OPEN_STATUS_ON_START = False
 
 # 设置日志
 logging.basicConfig(
@@ -102,6 +103,7 @@ class ConfigManager:
         self.ctp_pass = ""
         self.proxy_server = DEFAULT_PROXY_SERVER
         self.preferred_front = DEFAULT_CTP_FRONT
+        self.open_status_on_start = DEFAULT_OPEN_STATUS_ON_START
         self.load()
 
     def load(self):
@@ -117,16 +119,21 @@ class ConfigManager:
                         data.get("preferred_front", DEFAULT_CTP_FRONT)
                         or DEFAULT_CTP_FRONT
                     )
+                    self.open_status_on_start = bool(
+                        data.get("open_status_on_start", DEFAULT_OPEN_STATUS_ON_START)
+                    )
                 logger.info(f"配置已加载 {len(self.rules)} 条规则")
             except Exception as e:
                 logger.error(f"加载配置失败: {e}")
                 self.rules = self.DEFAULT_RULES.copy()
                 self.proxy_server = DEFAULT_PROXY_SERVER
                 self.preferred_front = DEFAULT_CTP_FRONT
+                self.open_status_on_start = DEFAULT_OPEN_STATUS_ON_START
         else:
             self.rules = self.DEFAULT_RULES.copy()
             self.proxy_server = DEFAULT_PROXY_SERVER
             self.preferred_front = DEFAULT_CTP_FRONT
+            self.open_status_on_start = DEFAULT_OPEN_STATUS_ON_START
             self.save()
 
     def save(self):
@@ -137,6 +144,7 @@ class ConfigManager:
                 "ctp_pass": self.ctp_pass,
                 "proxy_server": self.proxy_server or "",
                 "preferred_front": self.preferred_front or DEFAULT_CTP_FRONT,
+                "open_status_on_start": bool(self.open_status_on_start),
             }
             with open(CONFIG_FILE, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
@@ -178,12 +186,14 @@ class CTPRunner:
         self.base_prices: Dict[str, float] = {}
         self.reader_thread: Optional[threading.Thread] = None
         self.stderr_thread: Optional[threading.Thread] = None
+        self.tick_file_thread: Optional[threading.Thread] = None
         self.stderr_lines: List[str] = []
         self.status: str = "未连接"
         self.last_tick_time: str = "-"
         self.start_timestamp: float = 0.0
         self.proxy_forwarder: Optional["ProxyForwarder"] = None
         self.current_front: str = ""
+        self.tick_output_path: str = ""
 
     def _parse_front_text(self, front_text: str) -> Tuple[str, int]:
         front = (front_text or "").strip()
@@ -221,13 +231,15 @@ class CTPRunner:
     def _normalize_front(self, host: str, port: int) -> str:
         return f"tcp://{host}:{port}"
 
-    def _build_go_command(self, go_exe: str, front: str) -> List[str]:
+    def _build_go_command(self, go_exe: str, front: str, out_path: str) -> List[str]:
         return [
             go_exe,
             "run",
             "./src/iron_ore_ctp",
             "-front",
             front,
+            "-out",
+            out_path,
             "-user",
             self.config.ctp_user,
             "-pass",
@@ -268,7 +280,13 @@ class CTPRunner:
         except Exception as e:
             logger.error(f"代理配置不可用，回退直连前置: {e}")
 
-        cmd = self._build_go_command(go_exe, front_to_use)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.tick_output_path = str(
+            (Path("../trend_analysis/data") / f"monitor_ticks_{timestamp}.jsonl").resolve()
+        )
+        logger.info(f"Tick 输出文件: {self.tick_output_path}")
+
+        cmd = self._build_go_command(go_exe, front_to_use, self.tick_output_path)
         logger.info(f"启动 CTP: {' '.join(cmd)}")
 
         try:
@@ -299,6 +317,8 @@ class CTPRunner:
             if path_items:
                 env["PATH"] = ";".join(path_items) + ";" + env.get("PATH", "")
 
+            self.tick_data = {}
+            self.base_prices = {}
             self.stderr_lines = []
             self.status = "启动中"
             self.last_tick_time = "-"
@@ -321,6 +341,9 @@ class CTPRunner:
 
             self.stderr_thread = threading.Thread(target=self._read_stderr, daemon=True)
             self.stderr_thread.start()
+
+            self.tick_file_thread = threading.Thread(target=self._read_tick_file, daemon=True)
+            self.tick_file_thread.start()
 
             for _ in range(FRONT_CONNECT_TIMEOUT_SEC * 10):
                 time.sleep(0.1)
@@ -537,16 +560,44 @@ class CTPRunner:
             if not line:
                 continue
 
-            # 解析 JSONL 行情
-            try:
-                data = json.loads(line)
-                if "instrument_id" in data:
-                    self._handle_tick(data)
-            except json.JSONDecodeError:
-                if line.startswith("STATUS:"):
-                    self._handle_status_line(line)
-                else:
-                    logger.info(f"CTP stdout: {line}")
+            if line.startswith("STATUS:"):
+                self._handle_status_line(line)
+            else:
+                logger.info(f"CTP stdout: {line}")
+
+    def _read_tick_file(self):
+        tick_file = Path(self.tick_output_path)
+        waited = 0.0
+        while self.running and waited < 30 and not tick_file.exists():
+            time.sleep(0.2)
+            waited += 0.2
+
+        if not tick_file.exists():
+            logger.warning(f"Tick 文件未创建: {self.tick_output_path}")
+            return
+
+        try:
+            with open(tick_file, "r", encoding="utf-8", errors="ignore") as f:
+                while self.running and self.process:
+                    line = f.readline()
+                    if not line:
+                        if self.process and self.process.poll() is not None:
+                            break
+                        time.sleep(0.1)
+                        continue
+
+                    line = line.strip()
+                    if not line:
+                        continue
+
+                    try:
+                        data = json.loads(line)
+                        if "instrument_id" in data:
+                            self._handle_tick(data)
+                    except json.JSONDecodeError:
+                        continue
+        except Exception as e:
+            logger.error(f"读取 Tick 文件失败: {e}")
 
     def _handle_status_line(self, line: str):
         logger.info(f"CTP status: {line}")
@@ -593,6 +644,9 @@ class CTPRunner:
 
             line = line.strip()
             if not line:
+                continue
+
+            if line == "exit status 15" and not self.running:
                 continue
 
             self.stderr_lines.append(line)
@@ -976,13 +1030,25 @@ class MonitorApp:
                     pass
 
     def build_front_menu(self):
+        def _make_switch_action(front_value: str):
+            def _action(_icon, _item):
+                self.switch_front(front_value)
+
+            return _action
+
+        def _make_checked(front_value: str):
+            def _checked(_item):
+                return self.config.preferred_front == front_value
+
+            return _checked
+
         items = []
         for front in DEFAULT_CTP_FRONTS:
             items.append(
                 pystray.MenuItem(
                     front,
-                    lambda icon, item, front=front: self.switch_front(front),
-                    checked=lambda item, front=front: self.config.preferred_front == front,
+                    _make_switch_action(front),
+                    checked=_make_checked(front),
                 )
             )
         return pystray.Menu(*items)
@@ -1048,6 +1114,10 @@ class MonitorApp:
 
         logger.info("托盘程序启动")
 
+        if self.config.open_status_on_start:
+            logger.info("配置启用：启动时打开状态窗口")
+            self.open_status()
+
         if self.config.ctp_user and self.config.ctp_pass:
             logger.info("检测到已配置 CTP 账号，启动后自动开始监控")
             self.start_monitoring()
@@ -1107,6 +1177,13 @@ class LoginDialog:
         )
         self.front_combo.pack(pady=5)
 
+        self.open_status_var = tk.BooleanVar(value=self.config.open_status_on_start)
+        ttk.Checkbutton(
+            frame,
+            text="启动时打开状态窗口",
+            variable=self.open_status_var,
+        ).pack(anchor="w", pady=(4, 2))
+
         btn_frame = ttk.Frame(frame)
         btn_frame.pack(pady=15)
 
@@ -1118,7 +1195,7 @@ class LoginDialog:
         )
 
         # 居中显示
-        self.center_window(460, 380)
+        self.center_window(460, 410)
 
         # 确保窗口显示在最前面
         self.dialog.attributes("-topmost", True)
@@ -1141,6 +1218,7 @@ class LoginDialog:
         self.config.ctp_pass = self.pass_entry.get()
         self.config.proxy_server = self.proxy_entry.get().strip()
         self.config.preferred_front = self.front_var.get().strip() or DEFAULT_CTP_FRONT
+        self.config.open_status_on_start = bool(self.open_status_var.get())
         self.config.save()
         self.dialog.destroy()
 
@@ -1527,8 +1605,37 @@ class StatusWindow:
         info_frame = ttk.Frame(self.window)
         info_frame.pack(fill="x", padx=5, pady=5)
 
-        self.connection_label = ttk.Label(info_frame, text="连接状态: 未连接")
+        self.hint_tooltip = None
+
+        self.current_connection_text = "未连接"
+        self.connection_label = ttk.Label(
+            info_frame,
+            text="连接状态: 未连接",
+            foreground="blue",
+            cursor="hand2",
+        )
         self.connection_label.pack(side="left", padx=(0, 12))
+        self.connection_label.bind("<Button-1>", self.copy_connection_status)
+        self.connection_label.bind(
+            "<Enter>",
+            lambda event: self.show_hint_tooltip(event, "点击复制连接状态"),
+        )
+        self.connection_label.bind("<Leave>", self.hide_hint_tooltip)
+
+        self.current_front_text = "-"
+        self.front_label = ttk.Label(
+            info_frame,
+            text="当前前置: -",
+            foreground="blue",
+            cursor="hand2",
+        )
+        self.front_label.pack(side="left", padx=(0, 12))
+        self.front_label.bind("<Button-1>", self.copy_current_front)
+        self.front_label.bind(
+            "<Enter>",
+            lambda event: self.show_hint_tooltip(event, "点击复制前置地址"),
+        )
+        self.front_label.bind("<Leave>", self.hide_hint_tooltip)
 
         self.last_tick_label = ttk.Label(info_frame, text="最近 Tick: -")
         self.last_tick_label.pack(side="left", padx=(0, 12))
@@ -1574,11 +1681,13 @@ class StatusWindow:
 
         try:
             status = "未连接"
+            current_front = self.config.preferred_front or "-"
             last_tick = "-"
             tick_count = 0
             startup_info = ""
             if self.ctp_runner:
                 status = self.ctp_runner.status
+                current_front = self.ctp_runner.current_front or current_front
                 last_tick = self.ctp_runner.last_tick_time
                 tick_count = len(self.ctp_runner.tick_data)
 
@@ -1587,7 +1696,10 @@ class StatusWindow:
                     if waited >= 5 and status in ("启动中", "已启动，等待连接"):
                         startup_info = f"（已等待 {waited}s，可能是网络/交易时段问题）"
 
-            self.connection_label.config(text=f"连接状态: {status}{startup_info}")
+            self.current_connection_text = f"{status}{startup_info}"
+            self.connection_label.config(text=f"连接状态: {self.current_connection_text}")
+            self.current_front_text = current_front
+            self.front_label.config(text=f"当前前置: {current_front}")
             self.last_tick_label.config(text=f"最近 Tick: {last_tick}")
             self.tick_count_label.config(text=f"Tick 数: {tick_count}")
 
@@ -1667,6 +1779,66 @@ class StatusWindow:
             self.alert_text.config(state="normal")
             self.alert_text.delete("1.0", "end")
             self.alert_text.config(state="disabled")
+        except Exception:
+            pass
+
+    def copy_current_front(self, _event=None):
+        front = (self.current_front_text or "").strip()
+        if not front or front == "-":
+            return
+
+        try:
+            self.window.clipboard_clear()
+            self.window.clipboard_append(front)
+            self.window.update()
+            logger.info(f"已复制当前前置到剪贴板: {front}")
+            self.hide_hint_tooltip()
+        except Exception:
+            pass
+
+    def copy_connection_status(self, _event=None):
+        status = (self.current_connection_text or "").strip()
+        if not status:
+            return
+
+        try:
+            self.window.clipboard_clear()
+            self.window.clipboard_append(status)
+            self.window.update()
+            logger.info(f"已复制连接状态到剪贴板: {status}")
+            self.hide_hint_tooltip()
+        except Exception:
+            pass
+
+    def show_hint_tooltip(self, event, text: str):
+        self.hide_hint_tooltip()
+        try:
+            tip = tk.Toplevel(self.window)
+            tip.wm_overrideredirect(True)
+            tip.wm_geometry(f"+{event.x_root + 10}+{event.y_root + 12}")
+
+            label = tk.Label(
+                tip,
+                text=text,
+                bg="#FFF9C4",
+                fg="#333333",
+                relief="solid",
+                bd=1,
+                padx=6,
+                pady=3,
+            )
+            label.pack()
+            self.hint_tooltip = tip
+        except Exception:
+            self.hint_tooltip = None
+
+    def hide_hint_tooltip(self, _event=None):
+        tip = self.hint_tooltip
+        self.hint_tooltip = None
+        if not tip:
+            return
+        try:
+            tip.destroy()
         except Exception:
             pass
 
