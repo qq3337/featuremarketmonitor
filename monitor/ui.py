@@ -17,6 +17,8 @@ from .core import (
     ConfigManager,
     CTPRunner,
     TickData,
+    TIMEFRAME_OPTIONS,
+    DEFAULT_TIMEFRAME,
     DEFAULT_CTP_FRONT,
     DEFAULT_CTP_FRONTS,
     DEFAULT_PROXY_SERVER,
@@ -721,6 +723,11 @@ class StatusWindow:
         info_frame.pack(fill="x", padx=5, pady=5)
 
         self.hint_tooltip = None
+        self.timeframe_options = list(TIMEFRAME_OPTIONS)
+        self.timeframe_label_to_key = {
+            label: key for key, label in self.timeframe_options
+        }
+        self.selected_timeframe = DEFAULT_TIMEFRAME
 
         self.current_connection_text = "未连接"
         self.connection_label = ttk.Label(
@@ -758,8 +765,33 @@ class StatusWindow:
         self.tick_count_label = ttk.Label(info_frame, text="Tick 数: 0")
         self.tick_count_label.pack(side="left")
 
+        period_frame = ttk.Frame(info_frame)
+        period_frame.pack(side="right", padx=(8, 0))
+        ttk.Label(period_frame, text="周期:").pack(side="left", padx=(0, 4))
+        default_label = next(
+            (
+                label
+                for key, label in self.timeframe_options
+                if key == self.selected_timeframe
+            ),
+            self.timeframe_options[0][1],
+        )
+        self.timeframe_var = tk.StringVar(value=default_label)
+        self.timeframe_combo = ttk.Combobox(
+            period_frame,
+            textvariable=self.timeframe_var,
+            values=[label for _, label in self.timeframe_options],
+            state="readonly",
+            width=8,
+        )
+        self.timeframe_combo.pack(side="left")
+        self.timeframe_combo.bind("<<ComboboxSelected>>", self.on_timeframe_changed)
+
         ttk.Button(info_frame, text="清空记录", command=self.clear_alerts).pack(
             side="right"
+        )
+        ttk.Button(info_frame, text="配置规则", command=self.open_rule_config).pack(
+            side="right", padx=(0, 6)
         )
 
         price_frame = ttk.LabelFrame(self.window, text="实时价格", padding=5)
@@ -768,6 +800,9 @@ class StatusWindow:
         columns = (
             "symbol",
             "name",
+            "monitor_state",
+            "rule_upper",
+            "rule_lower",
             "price",
             "change",
             "pre_close",
@@ -781,11 +816,16 @@ class StatusWindow:
         tree_container.rowconfigure(0, weight=1)
 
         self.price_tree = ttk.Treeview(tree_container, columns=columns, show="headings")
+        self.price_tree.tag_configure("rule_inactive", foreground="#888888")
+        self.price_tree.tag_configure("rule_active", foreground="#111111")
 
         self.price_tree.heading("symbol", text="代码")
         self.price_tree.heading("name", text="名称")
+        self.price_tree.heading("monitor_state", text="监控状态")
+        self.price_tree.heading("rule_upper", text="上限")
+        self.price_tree.heading("rule_lower", text="下限")
         self.price_tree.heading("price", text="最新价")
-        self.price_tree.heading("change", text="涨跌幅(昨收)")
+        self.price_tree.heading("change", text="涨跌幅")
         self.price_tree.heading("pre_close", text="昨收")
         self.price_tree.heading("open", text="今开")
         self.price_tree.heading("high", text="最高")
@@ -793,6 +833,9 @@ class StatusWindow:
 
         self.price_tree.column("symbol", width=70)
         self.price_tree.column("name", width=80)
+        self.price_tree.column("monitor_state", width=90)
+        self.price_tree.column("rule_upper", width=70)
+        self.price_tree.column("rule_lower", width=70)
         self.price_tree.column("price", width=70)
         self.price_tree.column("change", width=70)
         self.price_tree.column("pre_close", width=70)
@@ -814,6 +857,7 @@ class StatusWindow:
         self.price_tree.grid(row=0, column=0, sticky="nsew")
         y_scroll.grid(row=0, column=1, sticky="ns")
         x_scroll.grid(row=1, column=0, sticky="ew")
+        self.price_tree.bind("<Double-1>", self.on_price_tree_double_click)
 
         alert_frame = ttk.LabelFrame(self.window, text="提醒记录", padding=5)
         alert_frame.pack(fill="both", expand=True, padx=5, pady=5)
@@ -853,17 +897,21 @@ class StatusWindow:
                 self.price_tree.delete(item)
 
             for rule in self.config.rules:
-                if not rule.enabled:
-                    continue
-
                 inserted = False
                 if self.ctp_runner:
-                    tick = self.ctp_runner.get_tick(rule.symbol)
+                    tick = self.ctp_runner.get_period_snapshot(
+                        rule.symbol, self.selected_timeframe
+                    )
                     if tick:
-                        change_pct = self.ctp_runner.get_change_pct(rule.symbol)
+                        change_pct = self.ctp_runner.get_change_pct_by_timeframe(
+                            rule.symbol, self.selected_timeframe
+                        )
                         values = (
                             rule.symbol.upper(),
                             rule.name,
+                            "监控中" if rule.enabled else "已暂停",
+                            f"{rule.upper_price:.2f}",
+                            f"{rule.lower_price:.2f}",
                             f"{tick.last_price:.2f}",
                             f"{change_pct:+.2f}%",
                             f"{tick.pre_close_price:.2f}" if tick.pre_close_price else "-",
@@ -871,13 +919,22 @@ class StatusWindow:
                             f"{tick.highest_price:.2f}" if tick.highest_price else "-",
                             f"{tick.lowest_price:.2f}" if tick.lowest_price else "-",
                         )
-                        self.price_tree.insert("", "end", values=values)
+                        has_rule_price = (rule.upper_price > 0) or (rule.lower_price > 0)
+                        self.price_tree.insert(
+                            "",
+                            "end",
+                            values=values,
+                            tags=("rule_active" if has_rule_price else "rule_inactive",),
+                        )
                         inserted = True
 
                 if not inserted:
                     values = (
                         rule.symbol.upper(),
                         rule.name,
+                        "监控中" if rule.enabled else "已暂停",
+                        f"{rule.upper_price:.2f}",
+                        f"{rule.lower_price:.2f}",
                         "-",
                         "-",
                         "-",
@@ -885,7 +942,13 @@ class StatusWindow:
                         "-",
                         "-",
                     )
-                    self.price_tree.insert("", "end", values=values)
+                    has_rule_price = (rule.upper_price > 0) or (rule.lower_price > 0)
+                    self.price_tree.insert(
+                        "",
+                        "end",
+                        values=values,
+                        tags=("rule_active" if has_rule_price else "rule_inactive",),
+                    )
         except Exception:
             pass  # 窗口可能已关闭
         if self.visible:
@@ -901,6 +964,48 @@ class StatusWindow:
             self.window.withdraw()
         except Exception:
             pass
+
+    def on_timeframe_changed(self, _event=None):
+        label = (self.timeframe_var.get() or "").strip()
+        timeframe = self.timeframe_label_to_key.get(label)
+        if timeframe:
+            self.selected_timeframe = timeframe
+        if self.visible:
+            self.refresh()
+
+    def open_rule_config(self):
+        def _open():
+            try:
+                ConfigWindow(self.config)
+            except Exception as e:
+                logger.error(f"打开规则配置窗口失败: {e}")
+
+        threading.Thread(target=_open, daemon=True).start()
+
+    def on_price_tree_double_click(self, event):
+        item_id = self.price_tree.identify_row(event.y)
+        column = self.price_tree.identify_column(event.x)
+        if not item_id:
+            return
+        if column != "#3":
+            return
+
+        values = self.price_tree.item(item_id, "values")
+        if not values:
+            return
+        symbol = (values[0] or "").strip().lower()
+        if not symbol:
+            return
+
+        rule = self.config.get_rule(symbol)
+        if not rule:
+            return
+
+        rule.enabled = not rule.enabled
+        self.config.add_rule(rule)
+        state_text = "监控中" if rule.enabled else "已暂停"
+        logger.info(f"状态窗口切换监控状态: {symbol} -> {state_text}")
+        self.refresh()
 
     def update_price(self, tick: TickData, rule: AlertRule, change_pct: float):
         """更新单个价格（由 tick 回调触发）"""

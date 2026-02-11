@@ -2,6 +2,7 @@
 """????????CTP ????????"""
 
 import os
+import ast
 import re
 import shutil
 import time
@@ -13,12 +14,15 @@ import select
 import base64
 import ssl
 import psutil
+from collections import deque
 from dataclasses import dataclass, asdict
-from typing import Dict, Optional, List, Tuple
-from datetime import datetime
+from typing import Dict, Optional, List, Tuple, Deque
+from datetime import datetime, timedelta
 from pathlib import Path
 from subprocess import Popen, PIPE
 from urllib.parse import urlparse
+from urllib.request import build_opener, ProxyHandler, Request
+from urllib.error import URLError
 
 CONFIG_FILE = "monitor_config.json"
 LOG_FILE = "monitor.log"
@@ -40,6 +44,21 @@ DEFAULT_CTP_FRONT = DEFAULT_CTP_FRONTS[0]
 FRONT_CONNECT_TIMEOUT_SEC = 12
 DEFAULT_PROXY_SERVER = "http://127.0.0.1:2082"
 DEFAULT_OPEN_STATUS_ON_START = False
+DATA_DIR = "data"
+TICK_HISTORY_MAXLEN = 120000
+TIMEFRAME_OPTIONS = [
+    ("1m", "1分钟"),
+    ("3m", "3分钟"),
+    ("5m", "5分钟"),
+    ("15m", "15分钟"),
+    ("30m", "30分钟"),
+    ("1h", "1小时"),
+    ("1d", "日"),
+    ("1w", "周"),
+]
+DEFAULT_TIMEFRAME = "1m"
+EXTERNAL_HISTORY_LIMIT = 240
+EXTERNAL_HISTORY_TIMEOUT_SEC = 6
 
 # 设置日志
 logging.basicConfig(
@@ -76,6 +95,7 @@ class TickData:
     volume: int = 0
     open_interest: float = 0.0
     update_time: str = ""
+    update_datetime: Optional[datetime] = None
 
 
 class ConfigManager:
@@ -97,6 +117,7 @@ class ConfigManager:
         self.proxy_server = DEFAULT_PROXY_SERVER
         self.preferred_front = DEFAULT_CTP_FRONT
         self.open_status_on_start = DEFAULT_OPEN_STATUS_ON_START
+        self.enable_external_history = True
         self.load()
 
     def load(self):
@@ -115,6 +136,9 @@ class ConfigManager:
                     self.open_status_on_start = bool(
                         data.get("open_status_on_start", DEFAULT_OPEN_STATUS_ON_START)
                     )
+                    self.enable_external_history = bool(
+                        data.get("enable_external_history", True)
+                    )
                 logger.info(f"配置已加载 {len(self.rules)} 条规则")
             except Exception as e:
                 logger.error(f"加载配置失败: {e}")
@@ -122,11 +146,13 @@ class ConfigManager:
                 self.proxy_server = DEFAULT_PROXY_SERVER
                 self.preferred_front = DEFAULT_CTP_FRONT
                 self.open_status_on_start = DEFAULT_OPEN_STATUS_ON_START
+                self.enable_external_history = True
         else:
             self.rules = self.DEFAULT_RULES.copy()
             self.proxy_server = DEFAULT_PROXY_SERVER
             self.preferred_front = DEFAULT_CTP_FRONT
             self.open_status_on_start = DEFAULT_OPEN_STATUS_ON_START
+            self.enable_external_history = True
             self.save()
 
     def save(self):
@@ -138,6 +164,7 @@ class ConfigManager:
                 "proxy_server": self.proxy_server or "",
                 "preferred_front": self.preferred_front or DEFAULT_CTP_FRONT,
                 "open_status_on_start": bool(self.open_status_on_start),
+                "enable_external_history": bool(self.enable_external_history),
             }
             with open(CONFIG_FILE, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
@@ -149,6 +176,7 @@ class ConfigManager:
         for i, r in enumerate(self.rules):
             if r.symbol == rule.symbol:
                 self.rules[i] = rule
+                self.save()
                 return
         self.rules.append(rule)
         self.save()
@@ -176,6 +204,8 @@ class CTPRunner:
         self.running = False
         self.tick_callbacks: List[callable] = []
         self.tick_data: Dict[str, TickData] = {}
+        self.tick_history: Dict[str, Deque[TickData]] = {}
+        self.external_history_loaded: Dict[str, bool] = {}
         self.base_prices: Dict[str, float] = {}
         self.reader_thread: Optional[threading.Thread] = None
         self.stderr_thread: Optional[threading.Thread] = None
@@ -187,6 +217,95 @@ class CTPRunner:
         self.proxy_forwarder: Optional["ProxyForwarder"] = None
         self.current_front: str = ""
         self.tick_output_path: str = ""
+
+    def _sina_symbol(self, symbol: str) -> str:
+        s = (symbol or "").strip().lower()
+        if not s:
+            return ""
+        if s.startswith(("sh", "sz", "nf_")):
+            return s
+        return f"nf_{s}"
+
+    def _build_history_opener(self):
+        proxy = (self.config.proxy_server or "").strip()
+        if not proxy:
+            return build_opener()
+        return build_opener(ProxyHandler({"http": proxy, "https": proxy}))
+
+    def _fetch_sina_lines(self, symbol: str, minutes: int) -> List[Tuple[datetime, float]]:
+        if minutes not in (1, 3, 5, 15, 30, 60):
+            return []
+
+        sina_symbol = self._sina_symbol(symbol)
+        if not sina_symbol:
+            return []
+
+        url = (
+            "https://stock2.finance.sina.com.cn/futures/api/json.php/"
+            "InnerFuturesNewService.getFewMinLine"
+            f"?symbol={sina_symbol}&type={minutes}"
+        )
+
+        opener = self._build_history_opener()
+        req = Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with opener.open(req, timeout=EXTERNAL_HISTORY_TIMEOUT_SEC) as resp:
+            content = resp.read().decode("utf-8", errors="ignore").strip()
+
+        if not content:
+            return []
+
+        try:
+            rows = ast.literal_eval(content)
+        except Exception:
+            return []
+
+        output: List[Tuple[datetime, float]] = []
+        for row in rows[-EXTERNAL_HISTORY_LIMIT:]:
+            if not isinstance(row, dict):
+                continue
+            if "d" not in row or "c" not in row:
+                continue
+            try:
+                ts = datetime.strptime(str(row["d"]).strip(), "%Y-%m-%d %H:%M:%S")
+                close_price = float(row["c"])
+            except Exception:
+                continue
+            output.append((ts, close_price))
+        return output
+
+    def _maybe_load_external_history(self, symbol: str):
+        symbol = (symbol or "").lower()
+        if not symbol:
+            return
+        if self.external_history_loaded.get(symbol):
+            return
+        if not self.config.enable_external_history:
+            self.external_history_loaded[symbol] = True
+            return
+
+        history = self.tick_history.setdefault(symbol, deque(maxlen=TICK_HISTORY_MAXLEN))
+        try:
+            loaded = 0
+            for minutes in (60, 30, 15, 5, 3, 1):
+                lines = self._fetch_sina_lines(symbol, minutes)
+                for ts, close_price in lines:
+                    history.append(
+                        TickData(
+                            symbol=symbol,
+                            last_price=close_price,
+                            update_time=ts.strftime("%H:%M:%S"),
+                            update_datetime=ts,
+                        )
+                    )
+                    loaded += 1
+            if loaded:
+                logger.info(f"外部历史已加载: {symbol} ({loaded}条)")
+        except URLError as e:
+            logger.warning(f"外部历史网络请求失败: {symbol}, {e}")
+        except Exception as e:
+            logger.warning(f"外部历史加载失败: {symbol}, {e}")
+        finally:
+            self.external_history_loaded[symbol] = True
 
     def _parse_front_text(self, front_text: str) -> Tuple[str, int]:
         front = (front_text or "").strip()
@@ -286,8 +405,9 @@ class CTPRunner:
             logger.error(f"代理配置不可用，回退直连前置: {e}")
 
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        Path(DATA_DIR).mkdir(parents=True, exist_ok=True)
         self.tick_output_path = str(
-            (Path("../trend_analysis/data") / f"monitor_ticks_{timestamp}.jsonl").resolve()
+            (Path(DATA_DIR) / f"monitor_ticks_{timestamp}.jsonl").resolve()
         )
         logger.info(f"Tick 输出文件: {self.tick_output_path}")
 
@@ -327,6 +447,8 @@ class CTPRunner:
                 env["PATH"] = ";".join(path_items) + ";" + env.get("PATH", "")
 
             self.tick_data = {}
+            self.tick_history = {}
+            self.external_history_loaded = {}
             self.base_prices = {}
             self.stderr_lines = []
             self.status = "启动中"
@@ -693,8 +815,13 @@ class CTPRunner:
             volume=data.get("volume", 0),
             open_interest=data.get("open_interest", 0),
             update_time=data.get("update_time", ""),
+            update_datetime=datetime.now(),
         )
         self.tick_data[symbol] = tick
+        history = self.tick_history.setdefault(
+            symbol, deque(maxlen=TICK_HISTORY_MAXLEN)
+        )
+        history.append(tick)
         self.last_tick_time = tick.update_time or datetime.now().strftime("%H:%M:%S")
         self.status = "行情接收中"
 
@@ -721,11 +848,106 @@ class CTPRunner:
 
         # 涨跌幅优先按昨收计算；若昨收不可用则回退到启动后首个有效价
         base = tick.pre_close_price if tick.pre_close_price > 0 else 0.0
-        base = tick.pre_close_price if tick.pre_close_price > 0 else 0.0
         if base <= 0:
             base = self.base_prices.get(symbol.lower(), tick.last_price)
         if base == 0:
             return 0.0
+        return ((tick.last_price - base) / base) * 100
+
+    def _timeframe_start(self, ts: datetime, timeframe: str) -> datetime:
+        timeframe = (timeframe or DEFAULT_TIMEFRAME).lower()
+        minute = ts.minute
+
+        if timeframe == "1m":
+            return ts.replace(second=0, microsecond=0)
+        if timeframe == "3m":
+            return ts.replace(minute=(minute // 3) * 3, second=0, microsecond=0)
+        if timeframe == "5m":
+            return ts.replace(minute=(minute // 5) * 5, second=0, microsecond=0)
+        if timeframe == "15m":
+            return ts.replace(minute=(minute // 15) * 15, second=0, microsecond=0)
+        if timeframe == "30m":
+            return ts.replace(minute=(minute // 30) * 30, second=0, microsecond=0)
+        if timeframe == "1h":
+            return ts.replace(minute=0, second=0, microsecond=0)
+        if timeframe == "1d":
+            return ts.replace(hour=0, minute=0, second=0, microsecond=0)
+        if timeframe == "1w":
+            day_start = ts.replace(hour=0, minute=0, second=0, microsecond=0)
+            return day_start - timedelta(days=day_start.weekday())
+
+        return ts.replace(second=0, microsecond=0)
+
+    def get_period_snapshot(self, symbol: str, timeframe: str) -> Optional[TickData]:
+        symbol = (symbol or "").lower()
+        current = self.tick_data.get(symbol)
+        if not current:
+            return None
+
+        timeframe = (timeframe or DEFAULT_TIMEFRAME).lower()
+        if timeframe == "1d":
+            return current
+
+        self._maybe_load_external_history(symbol)
+
+        history = self.tick_history.get(symbol)
+        if not history:
+            return current
+
+        now_ts = current.update_datetime or datetime.now()
+        current_period_start = self._timeframe_start(now_ts, timeframe)
+        previous_period_start = None
+        previous_close_price = 0.0
+        period_open_price = current.last_price
+
+        for item in reversed(history):
+            item_ts = item.update_datetime
+            if item_ts is None:
+                continue
+
+            item_period_start = self._timeframe_start(item_ts, timeframe)
+            if item_period_start == current_period_start:
+                period_open_price = item.last_price
+                continue
+
+            if previous_period_start is None:
+                previous_period_start = item_period_start
+                previous_close_price = item.last_price
+                continue
+
+            if item_period_start != previous_period_start:
+                break
+
+        return TickData(
+            symbol=current.symbol,
+            last_price=current.last_price,
+            pre_close_price=(
+                previous_close_price
+                if previous_close_price > 0
+                else current.pre_close_price
+            ),
+            open_price=period_open_price if period_open_price > 0 else current.open_price,
+            highest_price=current.highest_price,
+            lowest_price=current.lowest_price,
+            volume=current.volume,
+            open_interest=current.open_interest,
+            update_time=current.update_time,
+            update_datetime=current.update_datetime,
+        )
+
+    def get_change_pct_by_timeframe(self, symbol: str, timeframe: str) -> float:
+        tick = self.get_period_snapshot(symbol, timeframe)
+        if not tick or tick.last_price == 0:
+            return 0.0
+
+        base = tick.pre_close_price if tick.pre_close_price > 0 else 0.0
+        if base <= 0:
+            base = tick.open_price if tick.open_price > 0 else 0.0
+        if base <= 0:
+            base = self.base_prices.get(symbol.lower(), tick.last_price)
+        if base == 0:
+            return 0.0
+
         return ((tick.last_price - base) / base) * 100
 
     def find_go_program(self) -> bool:

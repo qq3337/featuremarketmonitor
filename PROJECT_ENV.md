@@ -9,6 +9,9 @@
 - Run monitor:
   `D:\Python\Python311\python.exe market_monitor.py`
 
+- Runtime data directory:
+  `data\` (under current project directory)
+
 - Go executable path: V:\tools\develop\go\go1.25.6.windows-amd64\go\bin\go.exe
 
 ## Bundled CTP executable
