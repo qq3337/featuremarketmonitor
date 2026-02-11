@@ -27,6 +27,10 @@ GO_CTP_PATH = "../trend_analysis/src/iron_ore_ctp"
 GO_EXE_HINTS = [
     r"V:\tools\develop\go\go1.25.6.windows-amd64\go\bin\go.exe",
 ]
+BUNDLED_CTP_EXE = "bin/iron_ore_ctp.exe"
+FALLBACK_CTP_EXE = "../trend_analysis/src/iron_ore_ctp/iron_ore_ctp.exe"
+TREND_ANALYSIS_ROOT = "../trend_analysis"
+CTP_FLOW_PREFIX = "tmp/ctp_flow"
 DEFAULT_CTP_FRONTS = [
     "tcp://182.254.243.31:30011",
     "tcp://182.254.243.31:30012",
@@ -220,11 +224,8 @@ class CTPRunner:
     def _normalize_front(self, host: str, port: int) -> str:
         return f"tcp://{host}:{port}"
 
-    def _build_go_command(self, go_exe: str, front: str, out_path: str) -> List[str]:
+    def _build_ctp_args(self, front: str, out_path: str) -> List[str]:
         return [
-            go_exe,
-            "run",
-            "./src/iron_ore_ctp",
             "-front",
             front,
             "-out",
@@ -236,7 +237,20 @@ class CTPRunner:
             "-auto-main",
             "-instruments",
             ",".join(self.config.get_enabled_symbols()),
+            "-flow-path",
+            CTP_FLOW_PREFIX,
         ]
+
+    def _build_go_command(self, go_exe: str, front: str, out_path: str) -> List[str]:
+        return [
+            go_exe,
+            "run",
+            "./src/iron_ore_ctp",
+            *self._build_ctp_args(front, out_path),
+        ]
+
+    def _build_exe_command(self, exe_path: str, front: str, out_path: str) -> List[str]:
+        return [exe_path, *self._build_ctp_args(front, out_path)]
 
     def _cleanup_proxy_forwarder(self):
         if self.proxy_forwarder:
@@ -261,7 +275,9 @@ class CTPRunner:
         )
         return proxied_front
 
-    def _start_single_front(self, go_exe: str, front: str) -> bool:
+    def _start_single_front(
+        self, runner: str, front: str, use_go_run: bool, runner_cwd: str
+    ) -> bool:
         self._cleanup_proxy_forwarder()
         front_to_use = front
         try:
@@ -275,7 +291,11 @@ class CTPRunner:
         )
         logger.info(f"Tick 输出文件: {self.tick_output_path}")
 
-        cmd = self._build_go_command(go_exe, front_to_use, self.tick_output_path)
+        cmd = (
+            self._build_go_command(runner, front_to_use, self.tick_output_path)
+            if use_go_run
+            else self._build_exe_command(runner, front_to_use, self.tick_output_path)
+        )
         logger.info(f"启动 CTP: {' '.join(cmd)}")
 
         try:
@@ -320,7 +340,7 @@ class CTPRunner:
                 stderr=PIPE,
                 text=True,
                 bufsize=1,
-                cwd="../trend_analysis",
+                cwd=runner_cwd,
                 env=env,
             )
             self.running = True
@@ -527,12 +547,19 @@ class CTPRunner:
             logger.error("未找到 go.exe，请安装 Go 或将 go.exe 加入 PATH")
             return False
 
+        use_go_run = go_exe.lower().endswith("go.exe")
+        runner_cwd = (
+            str(Path(TREND_ANALYSIS_ROOT).resolve())
+            if use_go_run
+            else str(Path(".").resolve())
+        )
+
         fronts = self._get_front_candidates()
         logger.info(f"准备连接前置列表: {', '.join(fronts)}")
 
         for idx, front in enumerate(fronts, start=1):
             logger.info(f"尝试前置({idx}/{len(fronts)}): {front}")
-            if self._start_single_front(go_exe, front):
+            if self._start_single_front(go_exe, front, use_go_run, runner_cwd):
                 return True
 
         logger.error("所有前置地址连接失败")
@@ -694,6 +721,7 @@ class CTPRunner:
 
         # 涨跌幅优先按昨收计算；若昨收不可用则回退到启动后首个有效价
         base = tick.pre_close_price if tick.pre_close_price > 0 else 0.0
+        base = tick.pre_close_price if tick.pre_close_price > 0 else 0.0
         if base <= 0:
             base = self.base_prices.get(symbol.lower(), tick.last_price)
         if base == 0:
@@ -702,11 +730,17 @@ class CTPRunner:
 
     def find_go_program(self) -> bool:
         """检查 Go 程序是否存在"""
-        base_path = Path("../trend_analysis")
+        if self.find_ctp_executable():
+            return True
+        base_path = Path(TREND_ANALYSIS_ROOT)
         src_path = base_path / "src" / "iron_ore_ctp"
         return src_path.exists()
 
     def find_go_executable(self) -> Optional[str]:
+        ctp_exe = self.find_ctp_executable()
+        if ctp_exe:
+            return ctp_exe
+
         go_path = shutil.which("go")
         if go_path:
             return go_path
@@ -715,6 +749,16 @@ class CTPRunner:
             if Path(candidate).exists():
                 return candidate
 
+        return None
+
+    def find_ctp_executable(self) -> Optional[str]:
+        candidates = [
+            Path(BUNDLED_CTP_EXE),
+            Path(FALLBACK_CTP_EXE),
+        ]
+        for candidate in candidates:
+            if candidate.exists():
+                return str(candidate.resolve())
         return None
 
 

@@ -684,8 +684,11 @@ class StatusWindow:
         self.setup_ui()
         self.refresh()
 
+        self.window.resizable(True, True)
+        self.window.minsize(720, 460)
+
         # 居中显示
-        self.center_window(500, 380)
+        self.center_window(840, 560)
 
         # 确保窗口显示在最前面
         self.window.attributes("-topmost", True)
@@ -765,7 +768,12 @@ class StatusWindow:
             "high",
             "low",
         )
-        self.price_tree = ttk.Treeview(price_frame, columns=columns, show="headings")
+        tree_container = ttk.Frame(price_frame)
+        tree_container.pack(fill="both", expand=True)
+        tree_container.columnconfigure(0, weight=1)
+        tree_container.rowconfigure(0, weight=1)
+
+        self.price_tree = ttk.Treeview(tree_container, columns=columns, show="headings")
 
         self.price_tree.heading("symbol", text="代码")
         self.price_tree.heading("name", text="名称")
@@ -785,7 +793,20 @@ class StatusWindow:
         self.price_tree.column("high", width=60)
         self.price_tree.column("low", width=60)
 
-        self.price_tree.pack(fill="both", expand=True)
+        y_scroll = ttk.Scrollbar(
+            tree_container, orient="vertical", command=self.price_tree.yview
+        )
+        x_scroll = ttk.Scrollbar(
+            tree_container, orient="horizontal", command=self.price_tree.xview
+        )
+        self.price_tree.configure(
+            yscrollcommand=y_scroll.set,
+            xscrollcommand=x_scroll.set,
+        )
+
+        self.price_tree.grid(row=0, column=0, sticky="nsew")
+        y_scroll.grid(row=0, column=1, sticky="ns")
+        x_scroll.grid(row=1, column=0, sticky="ew")
 
         alert_frame = ttk.LabelFrame(self.window, text="提醒记录", padding=5)
         alert_frame.pack(fill="both", expand=True, padx=5, pady=5)
