@@ -13,6 +13,9 @@ from .core import PID_FILE
 
 def write_pid():
     """写入当前进程 PID"""
+    pid_dir = os.path.dirname(PID_FILE)
+    if pid_dir:
+        os.makedirs(pid_dir, exist_ok=True)
     with open(PID_FILE, "w") as f:
         f.write(str(os.getpid()))
 

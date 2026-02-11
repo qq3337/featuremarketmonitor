@@ -22,7 +22,7 @@ from urllib.parse import urlparse
 
 CONFIG_FILE = "monitor_config.json"
 LOG_FILE = "monitor.log"
-PID_FILE = "monitor.pid"
+PID_FILE = "tmp/monitor.pid"
 GO_CTP_PATH = "../trend_analysis/src/iron_ore_ctp"
 GO_EXE_HINTS = [
     r"V:\tools\develop\go\go1.25.6.windows-amd64\go\bin\go.exe",
