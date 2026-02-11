@@ -51,16 +51,39 @@ def quit_running():
     if pid and is_running(pid):
         try:
             if sys.platform == "win32":
-                os.kill(pid, signal.CTRL_C_EVENT)
+                os.kill(pid, signal.SIGINT)
             else:
                 os.kill(pid, signal.SIGTERM)
 
             print(f"已发送退出信号到进程 {pid}")
-            time.sleep(1)
+            time.sleep(1.2)
 
             if is_running(pid):
-                psutil.Process(pid).terminate()
+                proc = psutil.Process(pid)
+                children = proc.children(recursive=True)
+                for child in children:
+                    try:
+                        child.terminate()
+                    except Exception:
+                        pass
+                proc.terminate()
                 print(f"已强制终止进程 {pid}")
+
+                time.sleep(1.0)
+                if is_running(pid):
+                    for child in children:
+                        try:
+                            child.kill()
+                        except Exception:
+                            pass
+                    proc.kill()
+                    print(f"已强制杀死进程 {pid}")
+
+            # 最后兜底：仍存活则使用 taskkill 强制结束整棵进程树
+            if is_running(pid) and sys.platform == "win32":
+                os.system(f"taskkill /PID {pid} /T /F >nul 2>&1")
+                if not is_running(pid):
+                    print(f"已通过 taskkill 强制结束进程树 {pid}")
 
             remove_pid()
             return True

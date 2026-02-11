@@ -5,6 +5,7 @@
 - Python ?????????
 """
 
+import signal
 import sys
 
 from monitor.ui import MonitorApp
@@ -45,32 +46,46 @@ def main():
     write_pid()
 
     app = MonitorApp()
+    cleaned = False
 
     # 注册退出时清理 PID
-    def cleanup():
+    def cleanup(remove_pid_file: bool = False):
+        nonlocal cleaned
+        if cleaned:
+            if remove_pid_file:
+                remove_pid()
+            return
+        cleaned = True
+
         app.stop_monitoring()
-        remove_pid()
         sw = app.status_window
-        if sw and sw.is_ready():
+        if sw:
             try:
-                sw.schedule(sw.destroy)
+                sw.shutdown()
             except Exception:
                 pass
+        if remove_pid_file:
+            remove_pid()
 
     # 替换原有的 on_quit
-    original_on_quit = app.on_quit
-
-    def on_quit_with_cleanup():
+    def on_quit_with_cleanup(*_args):
         cleanup()
         if app.icon:
             app.icon.stop()
 
     app.on_quit = on_quit_with_cleanup
 
+    if hasattr(signal, "SIGINT"):
+        signal.signal(signal.SIGINT, on_quit_with_cleanup)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, on_quit_with_cleanup)
+
     try:
         app.run()
+    except KeyboardInterrupt:
+        on_quit_with_cleanup()
     finally:
-        remove_pid()
+        cleanup(remove_pid_file=True)
 
 
 if __name__ == "__main__":

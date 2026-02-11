@@ -187,9 +187,9 @@ class MonitorApp:
     def on_quit(self):
         self.stop_monitoring()
         sw = self.status_window
-        if sw and sw.is_ready():
+        if sw:
             try:
-                sw.schedule(sw.destroy)
+                sw.shutdown()
             except Exception:
                 pass
         if self.icon:
@@ -645,6 +645,8 @@ class StatusWindow:
         self.visible = True
         self.alerts: List[str] = []
         self._ready = threading.Event()
+        self._closed = threading.Event()
+        self._thread_id: Optional[int] = None
 
         self.thread = threading.Thread(target=self._run_window, daemon=True)
         self.thread.start()
@@ -678,6 +680,7 @@ class StatusWindow:
                 pass
 
     def _run_window(self):
+        self._thread_id = threading.get_ident()
         self.window = tk.Tk()
         self.window.title("期货监控 - 实时状态")
 
@@ -700,7 +703,11 @@ class StatusWindow:
 
         self._ready.set()
 
-        self.window.mainloop()
+        try:
+            self.window.mainloop()
+        finally:
+            self._ready.clear()
+            self._closed.set()
 
     def center_window(self, width, height):
         screen_width = self.window.winfo_screenwidth()
@@ -990,12 +997,30 @@ class StatusWindow:
 
     def destroy(self):
         """销毁状态窗口（程序退出时调用）"""
+        if self._thread_id is not None and threading.get_ident() != self._thread_id:
+            self.schedule(self.destroy)
+            return
+
         self.visible = False
         self._ready.clear()
+        try:
+            self.hide_hint_tooltip()
+            self.window.quit()
+        except Exception:
+            pass
         try:
             self.window.destroy()
         except Exception:
             pass
+
+    def shutdown(self, timeout: float = 2.0):
+        """线程安全关闭状态窗口，并等待 UI 线程结束。"""
+        if self.is_ready():
+            self.destroy()
+
+        self._closed.wait(timeout)
+        if self.thread.is_alive():
+            self.thread.join(0.2)
 
 
 # ==================== PID 管理 ====================
