@@ -1,0 +1,13 @@
+# CTP 流文件
+ctp_flow/
+
+# 配置文件（含账号密码）
+monitor_config_ctp.json
+
+# 日志文件
+*.log
+
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo

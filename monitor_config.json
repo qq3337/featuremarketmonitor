@@ -1,0 +1,26 @@
+{
+    "rules":  [
+                  {
+                      "symbol":  "i2605",
+                      "name":  "閾佺熆鐭?605",
+                      "upper_price":  0,
+                      "lower_price":  0,
+                      "upper_change_pct":  2,
+                      "lower_change_pct":  2,
+                      "enabled":  true
+                  },
+                  {
+                      "symbol":  "au2606",
+                      "name":  "榛勯噾2606",
+                      "upper_price":  0,
+                      "lower_price":  0,
+                      "upper_change_pct":  1,
+                      "lower_change_pct":  1,
+                      "enabled":  true
+                  }
+              ],
+    "ctp_user":  "cnnjly",
+    "ctp_pass":  "Yqqlmgsycl@2",
+    "proxy_server":  "http://127.0.0.1:2082",
+    "preferred_front":  "tcp://182.254.243.31:30013"
+}
