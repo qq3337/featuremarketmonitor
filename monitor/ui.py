@@ -755,13 +755,24 @@ class StatusWindow:
         price_frame = ttk.LabelFrame(self.window, text="实时价格", padding=5)
         price_frame.pack(fill="both", expand=True, padx=5, pady=5)
 
-        columns = ("symbol", "name", "price", "change", "high", "low")
+        columns = (
+            "symbol",
+            "name",
+            "price",
+            "change",
+            "pre_close",
+            "open",
+            "high",
+            "low",
+        )
         self.price_tree = ttk.Treeview(price_frame, columns=columns, show="headings")
 
         self.price_tree.heading("symbol", text="代码")
         self.price_tree.heading("name", text="名称")
         self.price_tree.heading("price", text="最新价")
-        self.price_tree.heading("change", text="涨跌幅")
+        self.price_tree.heading("change", text="涨跌幅(昨收)")
+        self.price_tree.heading("pre_close", text="昨收")
+        self.price_tree.heading("open", text="今开")
         self.price_tree.heading("high", text="最高")
         self.price_tree.heading("low", text="最低")
 
@@ -769,6 +780,8 @@ class StatusWindow:
         self.price_tree.column("name", width=80)
         self.price_tree.column("price", width=70)
         self.price_tree.column("change", width=70)
+        self.price_tree.column("pre_close", width=70)
+        self.price_tree.column("open", width=70)
         self.price_tree.column("high", width=60)
         self.price_tree.column("low", width=60)
 
@@ -825,6 +838,8 @@ class StatusWindow:
                             rule.name,
                             f"{tick.last_price:.2f}",
                             f"{change_pct:+.2f}%",
+                            f"{tick.pre_close_price:.2f}" if tick.pre_close_price else "-",
+                            f"{tick.open_price:.2f}" if tick.open_price else "-",
                             f"{tick.highest_price:.2f}" if tick.highest_price else "-",
                             f"{tick.lowest_price:.2f}" if tick.lowest_price else "-",
                         )
@@ -835,6 +850,8 @@ class StatusWindow:
                     values = (
                         rule.symbol.upper(),
                         rule.name,
+                        "-",
+                        "-",
                         "-",
                         "-",
                         "-",

@@ -65,6 +65,7 @@ class TickData:
 
     symbol: str
     last_price: float = 0.0
+    pre_close_price: float = 0.0
     open_price: float = 0.0
     highest_price: float = 0.0
     lowest_price: float = 0.0
@@ -658,6 +659,8 @@ class CTPRunner:
         tick = TickData(
             symbol=symbol,
             last_price=last_price,
+            pre_close_price=data.get("pre_close_price", 0),
+            open_price=data.get("open_price", 0),
             highest_price=data.get("high_price", 0),
             lowest_price=data.get("low_price", 0),
             volume=data.get("volume", 0),
@@ -689,7 +692,10 @@ class CTPRunner:
         if not tick or tick.last_price == 0:
             return 0.0
 
-        base = self.base_prices.get(symbol.lower(), tick.last_price)
+        # 涨跌幅优先按昨收计算；若昨收不可用则回退到启动后首个有效价
+        base = tick.pre_close_price if tick.pre_close_price > 0 else 0.0
+        if base <= 0:
+            base = self.base_prices.get(symbol.lower(), tick.last_price)
         if base == 0:
             return 0.0
         return ((tick.last_price - base) / base) * 100
