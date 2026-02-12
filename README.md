@@ -82,6 +82,15 @@ D:\Python\Python311\python.exe market_monitor.py
 - 可通过托盘菜单“切换前置”或配置项 `preferred_front` 指定首选前置。
 - 可通过 `open_status_on_start` 配置程序启动时自动打开“查看状态”窗口。
 
+## 连接诊断
+
+- 在“查看状态”窗口点击 `连接诊断`，可一键探测前置连通性。
+- 会同时检查：
+  - 行情前置（MD）直连可达性
+  - 交易前置（TD）直连可达性
+  - 若配置了 `proxy_server`，额外检查代理 CONNECT 链路
+- 诊断结果会显示每个前置的可达/不可达状态与耗时或错误原因，便于快速定位网络、代理或前置侧问题。
+
 ```json
 {
   "ctp_user": "your_simnow_user",
@@ -122,5 +131,6 @@ D:\Python\Python311\python.exe market_monitor.py
 ## 相关文档
 
 - `PROJECT_ENV.md`：项目环境路径说明
+- `WORK_PROGRESS.md`：当前工作进度与下次会话续接说明
 - [SimNow 官网](https://www.simnow.com.cn/)
 - [github.com/kkqy/ctp-go](https://github.com/kkqy/ctp-go)

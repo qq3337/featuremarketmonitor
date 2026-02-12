@@ -64,6 +64,7 @@ def main():
                 sw.shutdown()
             except Exception:
                 pass
+            app.status_window = None
         if remove_pid_file:
             remove_pid()
 
