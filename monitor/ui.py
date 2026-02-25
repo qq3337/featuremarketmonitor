@@ -122,9 +122,13 @@ class MonitorApp:
             color = "green" if self.running else "gray"
             self.icon.icon = self.create_icon_image(color)
             status = "运行中" if self.running else "已停止"
-            self.icon.title = f"期货监控 ({status})"
+            self.icon.title = f"FM ({status})"
 
     def open_login(self):
+        sw = self.status_window
+        if sw and sw.is_ready() and sw.visible:
+            sw.schedule(lambda: LoginDialog(self.config, parent=sw.window))
+            return
         LoginDialog(self.config)
 
     def open_status(self):
@@ -200,7 +204,7 @@ class MonitorApp:
             self.start_monitoring(silent=True)
 
         if self.icon:
-            self.icon.notify(f"已切换前置: {front}", "期货监控")
+            self.icon.notify(f"已切换前置: {front}", "FM")
 
     def show_notification(self, message: str):
         if self.icon:
@@ -241,18 +245,24 @@ class MonitorApp:
             pystray.MenuItem("切换前置", self.build_front_menu()),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("设置", self.open_login),
-            pystray.MenuItem("查看状态", self.open_status),
+            pystray.MenuItem(
+                "查看状态",
+                lambda _icon, _item: self.open_status(),
+                default=True,
+            ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("退出", lambda _icon, _item: self.try_quit()),
         )
 
         self.icon = pystray.Icon(
-            "futures_monitor", self.create_icon_image("gray"), "期货监控 (已停止)", menu
+            "futures_monitor", self.create_icon_image("gray"), "FM (已停止)", menu
         )
 
         logger.info("托盘程序启动")
 
-        if self.config.open_status_on_start:
+        if self.config.start_minimized:
+            logger.info("配置启用：启动后最小化（仅托盘驻留）")
+        else:
             logger.info("配置启用：启动时打开状态窗口")
             self.open_status()
 
@@ -268,14 +278,31 @@ class MonitorApp:
 class LoginDialog:
     """登录配置对话框"""
 
-    def __init__(self, config: ConfigManager):
+    def __init__(self, config: ConfigManager, parent=None):
         self.config = config
+        self.parent = parent
+        self.thread: Optional[threading.Thread] = None
 
-        self.thread = threading.Thread(target=self._run_dialog, daemon=True)
-        self.thread.start()
+        if self.parent is None:
+            self.thread = threading.Thread(target=self._run_dialog, daemon=True)
+            self.thread.start()
+        else:
+            self._run_dialog()
 
     def _run_dialog(self):
-        self.dialog = tk.Tk()
+        parent = self.parent
+        try:
+            if parent is not None and not parent.winfo_exists():
+                parent = None
+        except Exception:
+            parent = None
+
+        if parent is None:
+            self.dialog = tk.Tk()
+        else:
+            self.dialog = tk.Toplevel(parent)
+            self.dialog.transient(parent)
+
         self.dialog.title("CTP 账号配置")
         self.dialog.resizable(False, False)
 
@@ -320,11 +347,11 @@ class LoginDialog:
         self.td_front_entry.insert(0, self.config.td_front or DEFAULT_CTP_TD_FRONT)
         self.td_front_entry.pack(pady=5)
 
-        self.open_status_var = tk.BooleanVar(value=self.config.open_status_on_start)
+        self.start_minimized_var = tk.BooleanVar(value=self.config.start_minimized)
         ttk.Checkbutton(
             frame,
-            text="启动时打开状态窗口",
-            variable=self.open_status_var,
+            text="启动后最小化（仅托盘驻留）",
+            variable=self.start_minimized_var,
         ).pack(anchor="w", pady=(4, 2))
 
         self.confirm_exit_var = tk.BooleanVar(value=self.config.confirm_exit_on_quit)
@@ -344,8 +371,15 @@ class LoginDialog:
             side="left", padx=5
         )
 
+        # 按控件实际尺寸自适应窗口，避免高 DPI 或新增选项时被截断
+        self.dialog.update_idletasks()
+        target_width = max(460, self.dialog.winfo_reqwidth() + 24)
+        target_height = max(540, self.dialog.winfo_reqheight() + 24)
+
         # 居中显示
-        self.center_window(460, 485)
+        self.center_window(target_width, target_height)
+        self.dialog.after(30, lambda: self.center_window(target_width, target_height))
+        self.dialog.after(120, lambda: self.center_window(target_width, target_height))
 
         # 确保窗口显示在最前面
         self.dialog.attributes("-topmost", True)
@@ -354,13 +388,62 @@ class LoginDialog:
         self.dialog.after(200, lambda: self.dialog.attributes("-topmost", False))
 
         self.dialog.protocol("WM_DELETE_WINDOW", self.cancel)
-        self.dialog.mainloop()
+        if parent is None:
+            self.dialog.mainloop()
+        else:
+            self.dialog.grab_set()
+            self.dialog.wait_window()
 
     def center_window(self, width, height):
-        screen_width = self.dialog.winfo_screenwidth()
-        screen_height = self.dialog.winfo_screenheight()
-        x = (screen_width - width) // 2
-        y = (screen_height - height) // 2
+        vroot_x = self.dialog.winfo_vrootx()
+        vroot_y = self.dialog.winfo_vrooty()
+        vroot_w = self.dialog.winfo_vrootwidth()
+        vroot_h = self.dialog.winfo_vrootheight()
+        if vroot_w <= 0 or vroot_h <= 0:
+            vroot_x = 0
+            vroot_y = 0
+            vroot_w = self.dialog.winfo_screenwidth()
+            vroot_h = self.dialog.winfo_screenheight()
+
+        x = vroot_x + (vroot_w - width) // 2
+        y = vroot_y + (vroot_h - height) // 2
+        placement_mode = "screen"
+        parent_geom = "-"
+
+        parent = self.parent
+        if parent is not None:
+            try:
+                if parent.winfo_exists():
+                    parent_top = parent.winfo_toplevel()
+                    parent_top.update_idletasks()
+                    pw = parent_top.winfo_width()
+                    ph = parent_top.winfo_height()
+                    if pw <= 1:
+                        pw = parent_top.winfo_reqwidth()
+                    if ph <= 1:
+                        ph = parent_top.winfo_reqheight()
+
+                    if pw > 1 and ph > 1:
+                        px = parent_top.winfo_rootx()
+                        py = parent_top.winfo_rooty()
+                        parent_geom = f"{pw}x{ph}+{px}+{py}"
+                        x = px + (pw - width) // 2
+                        y = py + (ph - height) // 2
+                        placement_mode = "parent"
+            except Exception:
+                pass
+
+        x = max(vroot_x, min(x, vroot_x + vroot_w - width))
+        y = max(vroot_y, min(y, vroot_y + vroot_h - height))
+        logger.info(
+            "设置窗口定位: mode=%s parent=%s target=%sx%s pos=(%s,%s)",
+            placement_mode,
+            parent_geom,
+            width,
+            height,
+            x,
+            y,
+        )
         self.dialog.geometry(f"{width}x{height}+{x}+{y}")
 
     def save(self):
@@ -369,7 +452,7 @@ class LoginDialog:
         self.config.proxy_server = self.proxy_entry.get().strip()
         self.config.preferred_front = self.front_var.get().strip() or DEFAULT_CTP_FRONT
         self.config.td_front = self.td_front_entry.get().strip() or DEFAULT_CTP_TD_FRONT
-        self.config.open_status_on_start = bool(self.open_status_var.get())
+        self.config.start_minimized = bool(self.start_minimized_var.get())
         self.config.confirm_exit_on_quit = bool(self.confirm_exit_var.get())
         self.config.save()
         self.dialog.destroy()
@@ -925,7 +1008,7 @@ class StatusWindow:
     def _run_window(self):
         self._thread_id = threading.get_ident()
         self.window = tk.Tk()
-        self.window.title("期货监控 - 实时状态")
+        self.window.title("FM - 实时状态")
 
         self.setup_ui()
         self.refresh()
@@ -1040,6 +1123,9 @@ class StatusWindow:
 
         ttk.Button(action_frame, text="删除合约", command=self.delete_selected_contract).pack(
             side="left"
+        )
+        ttk.Button(action_frame, text="设置", command=self.open_settings).pack(
+            side="left", padx=(6, 0)
         )
         self.fetch_contract_button = ttk.Button(
             action_frame,
@@ -1378,35 +1464,13 @@ class StatusWindow:
         if self.contract_fetching:
             return
 
-        if self._is_monitor_running():
-            confirmed = messagebox.askyesno(
-                "提示",
-                "获取合约列表可能影响当前行情连接，是否先停止监控再查询？",
-                parent=self.window,
-            )
-            if not confirmed:
-                return
-            if not self.stop_callback:
-                messagebox.showwarning(
-                    "提示",
-                    "当前无法安全停止监控，请先在托盘中停止监控后再查询。",
-                    parent=self.window,
-                )
-                return
-            if self.stop_callback:
-                try:
-                    self.stop_callback()
-                except Exception as e:
-                    logger.error(f"停止监控失败: {e}")
-                    messagebox.showerror("错误", f"停止监控失败：{e}", parent=self.window)
-                    return
-                for _ in range(20):
-                    if not self._is_monitor_running():
-                        break
-                    time.sleep(0.1)
-
         if self.ctp_runner is None:
             self.ctp_runner = CTPRunner(self.config)
+
+        runner = self.ctp_runner
+        was_running = self._is_monitor_running()
+        pre_status = self._get_runner_status_text(runner)
+        pre_issue = self._is_connection_issue_status(pre_status)
 
         self.contract_fetching = True
         if self.fetch_contract_button:
@@ -1424,9 +1488,18 @@ class StatusWindow:
                     pass
 
         def _worker():
+            reconnect_reason = ""
             try:
-                contracts = self.ctp_runner.fetch_contract_list(months_ahead=14)
+                contracts = runner.fetch_contract_list(months_ahead=14)
             except Exception as e:
+                post_status = self._get_runner_status_text(runner)
+                reconnect_reason = self._build_reconnect_reason(
+                    runner=runner,
+                    was_running=was_running,
+                    pre_issue=pre_issue,
+                    pre_status=pre_status,
+                    post_status=post_status,
+                )
                 logger.error(f"获取合约列表失败: {e}")
                 self.schedule(
                     lambda: messagebox.showerror(
@@ -1435,14 +1508,37 @@ class StatusWindow:
                         parent=self.window,
                     )
                 )
+                if reconnect_reason:
+                    self.schedule(
+                        lambda reason=reconnect_reason: self._prompt_reconnect_after_contract_query(
+                            reason
+                        )
+                    )
                 self.schedule(_finish_fetch_state)
                 return
 
+            post_status = self._get_runner_status_text(runner)
+            reconnect_reason = self._build_reconnect_reason(
+                runner=runner,
+                was_running=was_running,
+                pre_issue=pre_issue,
+                pre_status=pre_status,
+                post_status=post_status,
+            )
+            query_diag = str(getattr(runner, "last_contract_query_diag", "") or "").strip()
+
             def _show_dialog():
+                if reconnect_reason:
+                    self._prompt_reconnect_after_contract_query(reconnect_reason)
+
                 if not contracts:
+                    detail = ""
+                    if query_diag:
+                        detail = f"\n\n查询阶段信息：\n{query_diag}"
                     messagebox.showwarning(
                         "提示",
-                        "未获取到可用合约，请检查网络或代理设置",
+                        "未获取到可用合约，当前交易前置可能未返回登录/查询回报，请检查连接诊断或稍后重试。"
+                        + detail,
                         parent=self.window,
                     )
                     return
@@ -1568,6 +1664,94 @@ class StatusWindow:
             self.schedule(_finish_fetch_state)
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _get_runner_status_text(self, runner: Optional[CTPRunner]) -> str:
+        if not runner:
+            return ""
+        return str(getattr(runner, "status", "")).strip()
+
+    def _is_connection_issue_status(self, status: str) -> bool:
+        text = (status or "").strip()
+        if not text:
+            return False
+        issue_prefixes = (
+            "前置连接断开",
+            "启动失败",
+            "运行异常",
+            "认证失败",
+            "登录失败",
+            "登录请求失败",
+            "订阅失败",
+            "订阅请求失败",
+        )
+        return any(text.startswith(prefix) for prefix in issue_prefixes)
+
+    def _runner_process_exited(self, runner: Optional[CTPRunner]) -> bool:
+        if not runner:
+            return False
+        process = getattr(runner, "process", None)
+        if process is None:
+            return False
+        try:
+            return process.poll() is not None
+        except Exception:
+            return False
+
+    def _build_reconnect_reason(
+        self,
+        runner: Optional[CTPRunner],
+        was_running: bool,
+        pre_issue: bool,
+        pre_status: str,
+        post_status: str,
+    ) -> str:
+        if not was_running:
+            return ""
+
+        process_exited = self._runner_process_exited(runner)
+        post_issue = self._is_connection_issue_status(post_status)
+        if not process_exited and (pre_issue or not post_issue):
+            return ""
+
+        if process_exited:
+            return "检测到行情进程已退出"
+        if post_status and post_status != pre_status:
+            return f"检测到连接状态变为：{post_status}"
+        return "检测到行情连接异常"
+
+    def _prompt_reconnect_after_contract_query(self, reason: str):
+        reason_text = (reason or "").strip() or "检测到行情连接异常"
+
+        if not self.start_callback or not self.stop_callback:
+            messagebox.showwarning(
+                "连接提示",
+                f"{reason_text}\n可在托盘菜单中手动停止并重启监控。",
+                parent=self.window,
+            )
+            return
+
+        if not messagebox.askyesno(
+            "连接提示",
+            f"{reason_text}\n可能受合约查询影响，是否立即尝试重连行情？",
+            parent=self.window,
+        ):
+            return
+
+        def _reconnect_worker():
+            try:
+                self.stop_callback()
+            except Exception as e:
+                logger.error(f"自动重连前停止监控失败: {e}")
+            time.sleep(0.5)
+            try:
+                try:
+                    self.start_callback(silent=True)
+                except TypeError:
+                    self.start_callback()
+            except Exception as e:
+                logger.error(f"自动重连启动监控失败: {e}")
+
+        threading.Thread(target=_reconnect_worker, daemon=True).start()
 
     def run_connection_diagnosis(self):
         if self.connection_diagnosing:
@@ -1697,6 +1881,9 @@ class StatusWindow:
         if not self.quit_callback:
             return
         self.quit_callback(parent=self.window)
+
+    def open_settings(self):
+        LoginDialog(self.config, parent=self.window)
 
     def _clear_price_inline_editor(self):
         editor = self.price_inline_editor
