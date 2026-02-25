@@ -53,6 +53,8 @@ FRONT_CONNECT_TIMEOUT_SEC = 12
 DEFAULT_PROXY_SERVER = "http://127.0.0.1:2082"
 DEFAULT_OPEN_STATUS_ON_START = False
 DEFAULT_CONFIRM_EXIT_ON_QUIT = True
+DEFAULT_START_MINIMIZED = False
+DEFAULT_HIDE_CONSOLE = True
 DATA_DIR = "data"
 TICK_HISTORY_MAXLEN = 120000
 TIMEFRAME_OPTIONS = [
@@ -157,6 +159,8 @@ class ConfigManager:
         self.td_front = DEFAULT_CTP_TD_FRONT
         self.open_status_on_start = DEFAULT_OPEN_STATUS_ON_START
         self.confirm_exit_on_quit = DEFAULT_CONFIRM_EXIT_ON_QUIT
+        self.start_minimized = DEFAULT_START_MINIMIZED
+        self.hide_console = DEFAULT_HIDE_CONSOLE
         self.enable_external_history = True
         self.load()
 
@@ -183,6 +187,12 @@ class ConfigManager:
                     self.confirm_exit_on_quit = bool(
                         data.get("confirm_exit_on_quit", DEFAULT_CONFIRM_EXIT_ON_QUIT)
                     )
+                    self.start_minimized = bool(
+                        data.get("start_minimized", DEFAULT_START_MINIMIZED)
+                    )
+                    self.hide_console = bool(
+                        data.get("hide_console", DEFAULT_HIDE_CONSOLE)
+                    )
                     self.enable_external_history = bool(
                         data.get("enable_external_history", True)
                     )
@@ -205,6 +215,7 @@ class ConfigManager:
 
                 self.preferred_front = preferred
                 self.td_front = td_front
+                self.open_status_on_start = False
 
                 if migrated:
                     logger.info("检测到旧前置配置，已自动迁移到当前可用前置")
@@ -218,6 +229,8 @@ class ConfigManager:
                 self.td_front = DEFAULT_CTP_TD_FRONT
                 self.open_status_on_start = DEFAULT_OPEN_STATUS_ON_START
                 self.confirm_exit_on_quit = DEFAULT_CONFIRM_EXIT_ON_QUIT
+                self.start_minimized = DEFAULT_START_MINIMIZED
+                self.hide_console = DEFAULT_HIDE_CONSOLE
                 self.enable_external_history = True
         else:
             self.rules = self.DEFAULT_RULES.copy()
@@ -226,6 +239,8 @@ class ConfigManager:
             self.td_front = DEFAULT_CTP_TD_FRONT
             self.open_status_on_start = DEFAULT_OPEN_STATUS_ON_START
             self.confirm_exit_on_quit = DEFAULT_CONFIRM_EXIT_ON_QUIT
+            self.start_minimized = DEFAULT_START_MINIMIZED
+            self.hide_console = DEFAULT_HIDE_CONSOLE
             self.enable_external_history = True
             self.save()
 
@@ -238,8 +253,9 @@ class ConfigManager:
                 "proxy_server": self.proxy_server or "",
                 "preferred_front": self.preferred_front or DEFAULT_CTP_FRONT,
                 "td_front": self.td_front or DEFAULT_CTP_TD_FRONT,
-                "open_status_on_start": bool(self.open_status_on_start),
                 "confirm_exit_on_quit": bool(self.confirm_exit_on_quit),
+                "start_minimized": bool(self.start_minimized),
+                "hide_console": bool(self.hide_console),
                 "enable_external_history": bool(self.enable_external_history),
             }
             with open(CONFIG_FILE, "w", encoding="utf-8") as f:
@@ -295,6 +311,7 @@ class CTPRunner:
         self.tick_output_path: str = ""
         self._front_disconnect_last_log_ts = 0.0
         self._front_disconnect_suppressed = 0
+        self.last_contract_query_diag: str = ""
 
     def _sina_symbol(self, symbol: str) -> str:
         s = (symbol or "").strip().lower()
@@ -464,7 +481,31 @@ class CTPRunner:
             CTP_QUERY_FLOW_PREFIX,
         ]
 
+    @staticmethod
+    def _extract_td_query_diag(stdout: str, stderr: str) -> str:
+        combined = "\n".join([(stdout or ""), (stderr or "")]).strip()
+        if not combined:
+            return ""
+
+        status_lines = [
+            ln.strip()
+            for ln in combined.replace("\r", "\n").split("\n")
+            if ln.strip().startswith("STATUS:")
+        ]
+        if not status_lines:
+            return ""
+
+        td_lines = [ln for ln in status_lines if "TD_" in ln or "INSTRUMENT" in ln]
+        if not td_lines:
+            td_lines = status_lines
+
+        if len(td_lines) > 6:
+            td_lines = td_lines[-6:]
+        return " | ".join(td_lines)
+
     def _fetch_contract_list_via_ctp(self) -> List[Tuple[str, str]]:
+        self.last_contract_query_diag = ""
+
         if not self.config.ctp_user or not self.config.ctp_pass:
             logger.warning("CTP 账号未配置，跳过 CTP 合约查询")
             return []
@@ -513,9 +554,26 @@ class CTPRunner:
 
                 try:
                     stdout_raw, stderr_raw = process.communicate(timeout=CONTRACT_LIST_CTP_TIMEOUT_SEC)
-                except TimeoutExpired:
+                except TimeoutExpired as te:
                     process.kill()
-                    process.communicate()
+                    out2, err2 = process.communicate()
+
+                    stdout_raw = (te.output or b"") + (out2 or b"")
+                    stderr_raw = (te.stderr or b"") + (err2 or b"")
+                    stdout = (stdout_raw or b"").decode("utf-8", errors="ignore")
+                    if not stdout.strip():
+                        stdout = (stdout_raw or b"").decode("gbk", errors="ignore")
+                    stderr = (stderr_raw or b"").decode("utf-8", errors="ignore")
+                    if not stderr.strip():
+                        stderr = (stderr_raw or b"").decode("gbk", errors="ignore")
+
+                    diag = self._extract_td_query_diag(stdout, stderr)
+                    if diag:
+                        self.last_contract_query_diag = diag
+                        logger.info(
+                            f"CTP 合约查询阶段超时({idx}/{len(td_fronts)}): {td_front} {diag}"
+                        )
+
                     logger.warning(
                         f"CTP 合约查询前置超时({idx}/{len(td_fronts)}): {td_front}"
                     )
@@ -527,6 +585,13 @@ class CTPRunner:
                 stderr = (stderr_raw or b"").decode("utf-8", errors="ignore")
                 if not stderr.strip():
                     stderr = (stderr_raw or b"").decode("gbk", errors="ignore")
+
+                diag = self._extract_td_query_diag(stdout, stderr)
+                if diag:
+                    self.last_contract_query_diag = diag
+                    logger.info(
+                        f"CTP 合约查询阶段({idx}/{len(td_fronts)}): {td_front} {diag}"
+                    )
 
                 if process.returncode != 0:
                     brief = (stderr or stdout or "").strip().replace("\r", " ").replace("\n", " ")

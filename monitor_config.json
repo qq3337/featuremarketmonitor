@@ -3,10 +3,10 @@
     {
       "symbol": "i2605",
       "name": "铁矿石2605",
-      "upper_price": 0,
-      "lower_price": 0,
-      "upper_change_pct": 2,
-      "lower_change_pct": 2,
+      "upper_price": 780.0,
+      "lower_price": 740.0,
+      "upper_change_pct": 4.0,
+      "lower_change_pct": 4.0,
       "enabled": true
     },
     {
@@ -23,5 +23,9 @@
   "ctp_pass": "Yqqlmgsycl@2",
   "proxy_server": "http://127.0.0.1:2082",
   "preferred_front": "tcp://182.254.243.31:30013",
-  "open_status_on_start": true
+  "td_front": "tcp://182.254.243.31:30001",
+  "confirm_exit_on_quit": false,
+  "start_minimized": false,
+  "hide_console": true,
+  "enable_external_history": true
 }

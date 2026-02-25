@@ -9,6 +9,7 @@ import signal
 import sys
 
 from monitor.ui import MonitorApp
+from monitor.core import ConfigManager
 from monitor.runtime import (
     quit_running,
     read_pid,
@@ -17,6 +18,20 @@ from monitor.runtime import (
     write_pid,
 )
 
+
+def _hide_console_window():
+    """Windows 下隐藏当前进程的控制台窗口"""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        hwnd = ctypes.windll.kernel32.GetConsoleWindow()
+        if hwnd:
+            ctypes.windll.user32.ShowWindow(hwnd, 0)  # SW_HIDE
+    except Exception:
+        pass
+
+
 def main():
     # 检查命令行参数
     if len(sys.argv) > 1:
@@ -24,13 +39,18 @@ def main():
             quit_running()
             return
         elif sys.argv[1] in ("--help", "-h", "help"):
-            print("期货行情监控托盘程序")
+            print("FM - 期货行情监控托盘程序")
             print("")
             print("用法:")
             print("  python market_monitor.py         # 启动程序")
             print("  python market_monitor.py --quit  # 退出正在运行的程序")
             print("  python market_monitor.py --help  # 显示帮助")
             return
+
+    # 尽早读取配置，根据 hide_console 决定是否隐藏控制台
+    cfg = ConfigManager()
+    if cfg.hide_console:
+        _hide_console_window()
 
     pid = read_pid()
     if pid and is_running(pid):

@@ -361,6 +361,13 @@ class LoginDialog:
             variable=self.confirm_exit_var,
         ).pack(anchor="w", pady=(0, 2))
 
+        self.hide_console_var = tk.BooleanVar(value=self.config.hide_console)
+        ttk.Checkbutton(
+            frame,
+            text="隐藏控制台窗口（重启后生效）",
+            variable=self.hide_console_var,
+        ).pack(anchor="w", pady=(0, 2))
+
         btn_frame = ttk.Frame(frame)
         btn_frame.pack(pady=15)
 
@@ -454,6 +461,7 @@ class LoginDialog:
         self.config.td_front = self.td_front_entry.get().strip() or DEFAULT_CTP_TD_FRONT
         self.config.start_minimized = bool(self.start_minimized_var.get())
         self.config.confirm_exit_on_quit = bool(self.confirm_exit_var.get())
+        self.config.hide_console = bool(self.hide_console_var.get())
         self.config.save()
         self.dialog.destroy()
 
@@ -1014,10 +1022,10 @@ class StatusWindow:
         self.refresh()
 
         self.window.resizable(True, True)
-        self.window.minsize(860, 480)
+        self.window.minsize(980, 480)
 
         # 居中显示
-        self.center_window(980, 560)
+        self.center_window(1100, 560)
 
         # 确保窗口显示在最前面
         self.window.attributes("-topmost", True)
@@ -1163,6 +1171,8 @@ class StatusWindow:
             "monitor_state",
             "rule_upper",
             "rule_lower",
+            "rule_upper_pct",
+            "rule_lower_pct",
             "price",
             "change",
             "pre_close",
@@ -1185,6 +1195,8 @@ class StatusWindow:
         self.price_tree.heading("monitor_state", text="监控状态")
         self.price_tree.heading("rule_upper", text="上限")
         self.price_tree.heading("rule_lower", text="下限")
+        self.price_tree.heading("rule_upper_pct", text="涨幅%")
+        self.price_tree.heading("rule_lower_pct", text="跌幅%")
         self.price_tree.heading("price", text="最新价")
         self.price_tree.heading("change", text="涨跌幅")
         self.price_tree.heading("pre_close", text="昨收")
@@ -1197,6 +1209,8 @@ class StatusWindow:
         self.price_tree.column("monitor_state", width=90)
         self.price_tree.column("rule_upper", width=70)
         self.price_tree.column("rule_lower", width=70)
+        self.price_tree.column("rule_upper_pct", width=60)
+        self.price_tree.column("rule_lower_pct", width=60)
         self.price_tree.column("price", width=70)
         self.price_tree.column("change", width=70)
         self.price_tree.column("pre_close", width=70)
@@ -1285,6 +1299,8 @@ class StatusWindow:
                                 "监控中" if rule.enabled else "已暂停",
                                 f"{rule.upper_price:.2f}",
                                 f"{rule.lower_price:.2f}",
+                                f"{rule.upper_change_pct:.2f}",
+                                f"{rule.lower_change_pct:.2f}",
                                 f"{tick.last_price:.2f}",
                                 f"{change_pct:+.2f}%",
                                 f"{tick.pre_close_price:.2f}" if tick.pre_close_price else "-",
@@ -1308,6 +1324,8 @@ class StatusWindow:
                             "监控中" if rule.enabled else "已暂停",
                             f"{rule.upper_price:.2f}",
                             f"{rule.lower_price:.2f}",
+                            f"{rule.upper_change_pct:.2f}",
+                            f"{rule.lower_change_pct:.2f}",
                             "-",
                             "-",
                             "-",
@@ -1327,7 +1345,7 @@ class StatusWindow:
                     "",
                     "end",
                     iid=self.add_row_iid,
-                    values=("新增", "", "", "", "", "-", "-", "-", "-", "-", "-"),
+                    values=("新增", "", "", "", "", "", "", "-", "-", "-", "-", "-", "-"),
                     tags=("add_row",),
                 )
 
@@ -1897,13 +1915,13 @@ class StatusWindow:
 
     def _begin_price_limit_inline_edit(self, item_id: str, column: str):
         values = self.price_tree.item(item_id, "values")
-        if not values or len(values) < 6:
+        if not values or len(values) < 8:
             return
 
-        if str(values[5]).strip() == "-":
+        col_map = {"#4": 3, "#5": 4, "#6": 5, "#7": 6}
+        col_index = col_map.get(column)
+        if col_index is None:
             return
-
-        col_index = 3 if column == "#4" else 4
         bbox = self.price_tree.bbox(item_id, column)
         if not bbox:
             return
@@ -1954,6 +1972,12 @@ class StatusWindow:
         elif column == "#5":
             rule.lower_price = value
             logger.info(f"状态窗口更新下限: {symbol} -> {value:.2f}")
+        elif column == "#6":
+            rule.upper_change_pct = value
+            logger.info(f"状态窗口更新涨幅阈值: {symbol} -> {value:.2f}%")
+        elif column == "#7":
+            rule.lower_change_pct = value
+            logger.info(f"状态窗口更新跌幅阈值: {symbol} -> {value:.2f}%")
         else:
             return
 
@@ -2028,7 +2052,7 @@ class StatusWindow:
                 self._begin_add_contract_inline_edit(item_id, column)
             return
 
-        if column in ("#4", "#5"):
+        if column in ("#4", "#5", "#6", "#7"):
             self._begin_price_limit_inline_edit(item_id, column)
             return
 

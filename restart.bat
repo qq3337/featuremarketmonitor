@@ -21,3 +21,4 @@ if exist tmp\monitor.pid del /f tmp\monitor.pid
 
 echo 正在启动程序...
 start "" D:\Python\Python311\python.exe market_monitor.py
+timeout /t 3 /nobreak >nul
