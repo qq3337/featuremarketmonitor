@@ -278,6 +278,19 @@ class MonitorApp:
         if self.icon:
             self.icon.stop()
 
+    def restart_app(self):
+        restart_bat = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "restart.bat"
+        )
+        if not os.path.isfile(restart_bat):
+            logger.error(f"restart.bat 不存在: {restart_bat}")
+            return
+        logger.info(f"通过托盘菜单触发重启: {restart_bat}")
+        try:
+            os.startfile(restart_bat)
+        except Exception as e:
+            logger.error(f"启动 restart.bat 失败: {e}")
+
     def try_quit(self, parent=None):
         if self.config.confirm_exit_on_quit:
             dialog = QuitConfirmDialog(parent)
@@ -307,6 +320,7 @@ class MonitorApp:
                 default=True,
             ),
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem("重启应用", lambda _icon, _item: self.restart_app()),
             pystray.MenuItem("退出", lambda _icon, _item: self.try_quit()),
         )
 
