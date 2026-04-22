@@ -1,6 +1,12 @@
-# 期货行情监控托盘程序
+# 期货行情监控托盘程序 (FM — Futures Monitor)
 
 Windows 系统托盘常驻程序，通过 Go CTP 程序获取 tick 级实时行情；当价格或涨跌幅触发规则时弹窗提醒。
+
+## About (English)
+
+**FM (Futures Monitor)** is a lightweight Windows system-tray application for monitoring Chinese futures markets in real time. A bundled Go subprocess connects to SimNow market-data fronts over the CTP protocol and streams tick data to the Python frontend, which evaluates user-defined alert rules (upper/lower price bounds and percentage moves against yesterday's close) and fires Windows toast notifications when breached. The status window shows live quotes alongside computed K-line bars across multiple timeframes (1m/3m/5m/15m/30m/1h/daily/weekly), with optional backfill from an external history source. Multi-front rotation, auto-reconnect, HTTP proxy tunneling, and graceful shutdown are built in.
+
+Stack: Python + Tkinter + pystray (tray UI) · Go + CTP (market data gateway) · Windows-only.
 
 ## 架构
 
