@@ -1,21 +1,21 @@
 {
   "rules": [
     {
-      "symbol": "i2605",
-      "name": "铁矿石2605",
-      "upper_price": 780.0,
-      "lower_price": 740.0,
-      "upper_change_pct": 4.0,
-      "lower_change_pct": 4.0,
-      "enabled": true
-    },
-    {
       "symbol": "au2606",
       "name": "黄金2606",
       "upper_price": 0,
-      "lower_price": 0,
-      "upper_change_pct": 1,
-      "lower_change_pct": 1,
+      "lower_price": 0.0,
+      "upper_change_pct": 6.0,
+      "lower_change_pct": 12.0,
+      "enabled": true
+    },
+    {
+      "symbol": "i2609",
+      "name": "I2609",
+      "upper_price": 795.0,
+      "lower_price": 750.0,
+      "upper_change_pct": 4.0,
+      "lower_change_pct": 4.0,
       "enabled": true
     }
   ],

@@ -101,10 +101,17 @@ CONTRACT_FETCH_PRODUCT_HINTS = [
 ]
 
 # 设置日志
+from logging.handlers import RotatingFileHandler
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[logging.FileHandler(LOG_FILE, encoding="utf-8"), logging.StreamHandler()],
+    handlers=[
+        RotatingFileHandler(
+            LOG_FILE, maxBytes=10 * 1024 * 1024, backupCount=3, encoding="utf-8"
+        ),
+        logging.StreamHandler(),
+    ],
 )
 logger = logging.getLogger(__name__)
 
@@ -931,7 +938,6 @@ class CTPRunner:
             self.config.ctp_user,
             "-pass",
             self.config.ctp_pass,
-            "-auto-main",
             "-instruments",
             ",".join(self.config.get_enabled_symbols()),
             "-flow-path",
@@ -1410,7 +1416,11 @@ class CTPRunner:
             symbol, deque(maxlen=TICK_HISTORY_MAXLEN)
         )
         history.append(tick)
-        self.last_tick_time = tick.update_time or datetime.now().strftime("%H:%M:%S")
+        date_str = (tick.update_datetime or datetime.now()).strftime("%Y-%m-%d")
+        self.last_tick_time = (
+            f"{date_str} {tick.update_time}" if tick.update_time
+            else (tick.update_datetime or datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
+        )
         self.status = "行情接收中"
 
         # 通知回调

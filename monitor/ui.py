@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """期货行情监控托盘界面。"""
 
+import os
 import time
 import threading
 from datetime import datetime
@@ -17,6 +18,7 @@ from .core import (
     ConfigManager,
     CTPRunner,
     TickData,
+    LOG_FILE,
     TIMEFRAME_OPTIONS,
     DEFAULT_TIMEFRAME,
     DEFAULT_CTP_FRONT,
@@ -25,6 +27,60 @@ from .core import (
     DEFAULT_PROXY_SERVER,
     logger,
 )
+
+
+def _open_log_file():
+    """使用系统默认程序打开日志文件。"""
+    path = os.path.abspath(LOG_FILE)
+    if not os.path.isfile(path):
+        logger.warning(f"日志文件不存在: {path}")
+        return
+    try:
+        os.startfile(path)
+    except Exception as e:
+        logger.error(f"打开日志文件失败: {e}")
+
+
+def showerror_with_log(title: str, message: str, parent=None):
+    """显示错误对话框，附带"查看日志"按钮。"""
+    dlg = tk.Toplevel(parent)
+    dlg.title(title)
+    dlg.resizable(False, False)
+    dlg.grab_set()
+
+    frame = tk.Frame(dlg, padx=16, pady=12)
+    frame.pack(fill="both", expand=True)
+
+    tk.Label(frame, text=message, wraplength=360, justify="left").pack(
+        anchor="w", pady=(0, 12)
+    )
+
+    btn_frame = tk.Frame(frame)
+    btn_frame.pack(fill="x")
+
+    tk.Button(
+        btn_frame, text="查看日志", width=10,
+        command=lambda: _open_log_file(),
+    ).pack(side="left")
+
+    tk.Button(
+        btn_frame, text="确定", width=10,
+        command=dlg.destroy,
+    ).pack(side="right")
+
+    dlg.update_idletasks()
+    w, h = dlg.winfo_reqwidth(), dlg.winfo_reqheight()
+    if parent and parent.winfo_exists():
+        px = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
+        py = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
+    else:
+        px = (dlg.winfo_screenwidth() - w) // 2
+        py = (dlg.winfo_screenheight() - h) // 2
+    dlg.geometry(f"+{px}+{py}")
+
+    dlg.transient(parent)
+    dlg.wait_window()
+
 
 class MonitorApp:
     """监控主程序"""
@@ -97,7 +153,7 @@ class MonitorApp:
             def _show_error():
                 root = tk.Tk()
                 root.withdraw()
-                messagebox.showerror(
+                showerror_with_log(
                     "错误",
                     "启动 CTP 失败，请检查网络代理、前置地址或交易时段",
                     parent=root,
@@ -1520,7 +1576,7 @@ class StatusWindow:
                 )
                 logger.error(f"获取合约列表失败: {e}")
                 self.schedule(
-                    lambda: messagebox.showerror(
+                    lambda: showerror_with_log(
                         "错误",
                         f"获取合约列表失败：{e}",
                         parent=self.window,
@@ -1799,7 +1855,7 @@ class StatusWindow:
             except Exception as e:
                 logger.error(f"连接诊断失败: {e}")
                 self.schedule(
-                    lambda: messagebox.showerror(
+                    lambda: showerror_with_log(
                         "错误",
                         f"连接诊断失败：{e}",
                         parent=self.window,

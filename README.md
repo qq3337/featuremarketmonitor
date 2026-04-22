@@ -80,7 +80,9 @@ D:\Python\Python311\python.exe market_monitor.py
 - Tick 数据输出到当前项目目录下 `data/monitor_ticks_*.jsonl`。
 - 非日线周期（1m/3m/5m/15m/30m/1h/周）在本地历史不足时，会尝试自动加载外部历史补齐周期开收盘。
 - 可通过托盘菜单“切换前置”或配置项 `preferred_front` 指定首选前置。
-- 可通过 `open_status_on_start` 配置程序启动时自动打开“查看状态”窗口。
+- `start_minimized` 控制启动行为：
+  - `false`：启动时自动打开状态窗口（主窗口）
+  - `true`：启动后仅托盘驻留（不自动弹出状态窗口）
 
 ## 连接诊断
 
@@ -98,7 +100,9 @@ D:\Python\Python311\python.exe market_monitor.py
   "proxy_server": "http://127.0.0.1:2082",
   "enable_external_history": true,
   "preferred_front": "tcp://182.254.243.31:30011",
-  "open_status_on_start": true,
+  "td_front": "tcp://182.254.243.31:30001",
+  "start_minimized": false,
+  "confirm_exit_on_quit": true,
   "rules": [
     {
       "symbol": "i2605",
